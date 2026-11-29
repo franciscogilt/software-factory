@@ -68,3 +68,42 @@ export function observationApi(repo: string, run: Runner = defaultRunner): Obser
     },
   };
 }
+
+export interface SecurityApi {
+  listOpen(): { number: number; title: string; body: string; labels: string[] }[];
+  createdSince(since: Date): number;
+  create(title: string, body: string, labels: string[]): number;
+  comment(number: number, body: string): void;
+  addLabel(number: number, label: string): void;
+}
+
+// Security tickets (origen:seguridad): same REST-only access as the observation tickets (GraphQL is not used).
+export function securityApi(repo: string, label: string, run: Runner = defaultRunner): SecurityApi {
+  type Issue = { number: number; title: string; body: string | null; created_at: string; labels: { name: string }[]; pull_request?: unknown };
+  const list = (state: 'open' | 'all', since?: Date) =>
+    (JSON.parse(run(['api', `repos/${repo}/issues?labels=${encodeURIComponent(label)}&state=${state}&per_page=100${since ? `&since=${since.toISOString()}` : ''}`])) as Issue[]).filter((i) => !i.pull_request);
+  const ensureLabel = (name: string) => {
+    try {
+      run(['api', '-X', 'POST', `repos/${repo}/labels`, '-f', `name=${name}`]);
+    } catch {
+      // label already exists
+    }
+  };
+  return {
+    listOpen: () => list('open').map((i) => ({ number: i.number, title: i.title, body: i.body ?? '', labels: i.labels.map((l) => l.name) })),
+    createdSince: (since) => list('all', since).filter((i) => new Date(i.created_at) >= since).length,
+    create(title, body, labels) {
+      const all = ['factory', label, ...labels];
+      all.forEach(ensureLabel);
+      const out = run(['api', '-X', 'POST', `repos/${repo}/issues`, '-f', `title=${title}`, '-f', `body=${body}`, ...all.flatMap((l) => ['-f', `labels[]=${l}`])]);
+      return (JSON.parse(out) as { number: number }).number;
+    },
+    comment(number, body) {
+      run(['api', '-X', 'POST', `repos/${repo}/issues/${number}/comments`, '-f', `body=${body}`]);
+    },
+    addLabel(number, name) {
+      ensureLabel(name);
+      run(['api', '-X', 'POST', `repos/${repo}/issues/${number}/labels`, '-f', `labels[]=${name}`]);
+    },
+  };
+}
