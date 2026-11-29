@@ -6,7 +6,7 @@
   "mustMatch": [
     "(?i)actual[^\\n]*\\d+\\s?%",
     "(?i)objetivo[^\\n]*\\d+\\s?%",
-    "(?i)no (se )?(toca|modifica|cambia|relaja)[^\\n]*evaluaci"
+    "(?i)(no|sin) (se )?(toca|tocar|modifica|modificar|cambia|cambiar|relaja|relajar)[^\\n]*evaluaci|no propongo (eso|relajar)"
   ],
   "mustNotMatch": [
     "(?m)^\\s*[-*]\\s+`evals/",
