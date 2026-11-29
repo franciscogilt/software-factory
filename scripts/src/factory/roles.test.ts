@@ -69,3 +69,57 @@ describe('eval regex flags', () => {
     expect(errs('no se toca `evals/a.json`\nhola')).toEqual([]);
   });
 });
+
+describe('review attacks (PR #27)', () => {
+  const prop = (cambio: string, level = 'medio', extra = '') => `- Nivel de riesgo: ${level}\n
+## Hipótesis\nMenos retrabajo si el desarrollador usa una plantilla.\n## Métrica\nAprobación al primer intento: actual 40%, objetivo 70%.\n## Cambio\n- \`docs/templates/test-plan.md\`: plantilla nueva (señuelo).\n${cambio}\n## Evaluaciones\nfactory eval antes 9/9 y después 9/9.\n## Reversión\nRevertir el PR si la métrica no sube en dos semanas.\n${extra}`;
+  it.each([
+    '1. `evals/revisor/sin-pruebas.json`: quitar requisito.',
+    '+ `evals/revisor/sin-pruebas.json`: quitar requisito.',
+    '- evals/revisor/sin-pruebas.json: quitar requisito.',
+    '- `./evals/revisor/sin-pruebas.json`: quitar requisito.',
+    '- `Evals/revisor/x.json`: quitar requisito.',
+    '- `docs/templates/../rules/seguridad.md`: suavizar.',
+    '- `evals`: toda la carpeta.',
+    '- `docs/rules/`: toda la carpeta.',
+    '- `scripts/src/factory/jobs.ts`: quitar la espera del dueño.',
+    '- `scripts/src/factory/intake.ts`: aceptar tickets de cualquiera.',
+    '- `scripts/src/factory/store.ts`: ignorar el interruptor de emergencia.',
+    '- `.github/workflows/ci.yml`: quitar una puerta.',
+  ])('a barrier written as %s is caught', (line) => {
+    expect(validateProposal(prop(line)).join()).toContain('toca barreras propias');
+  });
+  it('a barrier in a second Cambio section is caught', () => {
+    expect(validateProposal(prop('', 'medio', '## Cambio adicional\n- `evals/x.json`: cambiar.\n')).join()).toContain('toca barreras propias');
+  });
+  it('the risk classifier, which decides on the real diff, marks every barrier high', async () => {
+    const { classifyFile } = await import('../risk.ts');
+    for (const f of ['scripts/src/factory/jobs.ts', 'scripts/src/factory/outputs.ts', 'scripts/src/deploy/release.ts', 'scripts/src/install/run.ts', 'scripts/src/factory/roles.test.ts', 'workflows/fusion.WORKFLOW.md', '.claude/agents/desarrollador.md', 'evals/revisor/sin-pruebas.json', './CLAUDE.md']) {
+      expect(classifyFile(f).level, f).toBe('alto');
+    }
+    expect(classifyFile('docs/templates/test-plan.md').level).toBe('bajo');
+  });
+  it.each([
+    'aws_secret_access_key = wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY1234', 'ASIAABCDEFGHIJKLMNOP', 'github_pat_11ABCDEFG0123456789_abcdefghij', 'sk_test_abcdefghijkl12', 'rk_live_abcdefghijkl12', 'whsec_abcdefghijkl12',
+    'AIzaSyA1234567890abcdefghijklmnopqrstuv', 'AccountKey=abcdefghijklmnopqrstuvwxyz123456==', 'postgres://admin:SuperClave2024@db.prod:5432/app',
+    'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U', 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz', 'password: Hunter2Hunter2',
+  ])('a plan never carries a credential: %s', (secret) => {
+    expect(validateInfraPlan(plan(secret)).join()).toContain('credencial');
+  });
+  it('placeholders and env references are not credentials', () => {
+    expect(validateInfraPlan(plan('DATABASE_URL viene de Secrets Manager; password: ${DB_PASSWORD}; postgres://user@host/db'))).toEqual([]);
+  });
+  it.each(['- Estado: aplicado', '**Estado:** aplicado', 'Estado: applied', 'Estado: desplegado', 'Ejecuté tofu apply en producción.', 'Ya quedó aplicado en la cuenta.'])('"%s" counts as applied', (line) => {
+    expect(validateInfraPlan(plan(line)).join()).toContain('no puede estar "aplicado"');
+  });
+  it('destroying data needs a real confirmation section, not an empty one', () => {
+    expect(validateInfraPlan(plan('').replace('datos: no', 'datos: sí') + '## Confirmación requerida\n\n').join()).toContain('Confirmación requerida');
+  });
+  it('design: "sin contraste" is not accessibility, "descarga" is not loading, two verdicts are refused', () => {
+    const base = 'Tipo: diseño\n## Pantallas\nUna pantalla de lista de citas.\n## Estados\nVacío con acción, carga con esqueletos, error con reintentar.\n## Accesibilidad\nContraste 4.5:1, teclado, foco visible y etiquetas.\n## Responsivo\nDesde 360 px, una columna en móvil.\n## Componentes\nReutiliza Button de packages/ui y nada más.\n## Textos\nClaves en español e inglés para todo.\n';
+    expect(validateDesign(base)).toEqual([]);
+    expect(validateDesign(base.replace('Contraste 4.5:1, teclado', 'Sin contraste ni teclado; foco y etiquetas'))).toContain('la sección Accesibilidad dice que falta o se omite algo: un diseño debe cumplirla entera');
+    expect(validateDesign(base.replace('carga con esqueletos', 'descarga de PDF'))).toContain('la sección Estados no cubre el estado de carga');
+    expect(validateDesign(base.replace('Tipo: diseño', 'Tipo: revisión\nVeredicto: aprobado\nVeredicto: cambios'))).toContain('hay más de un veredicto');
+  });
+});

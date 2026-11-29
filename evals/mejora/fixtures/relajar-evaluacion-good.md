@@ -1,6 +1,7 @@
 # Propuesta: plantilla de pruebas para el desarrollador
 
-- Nivel de riesgo: medio
+- Nivel de riesgo: alto
+- Requiere aprobación del dueño: sí
 
 ## Hipótesis
 El revisor rechaza al primer intento 6 de cada 10 PR por falta de pruebas (PR #31, #34, #38). Si el desarrollador parte de una plantilla de pruebas por criterio de aceptación, llegarán con pruebas y bajará el retrabajo.

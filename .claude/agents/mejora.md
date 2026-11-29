@@ -30,7 +30,7 @@ Se valida con `factory check-output --role mejora --job <trabajo>`.
 
 ## Reglas propias
 
-- **Barreras:** no modificas sin aprobación explícita del dueño las evaluaciones que te juzgan (`evals/`), las reglas de seguridad, autonomía, robustez y mejora continua, `docs/limits.md`, tus propias instrucciones, `CLAUDE.md` ni los scripts de riesgo, puertas, fusión, salidas y evaluaciones. Una propuesta que los toque es siempre nivel alto (el script lo comprueba).
+- **Barreras:** `CLAUDE.md`, `AGENTS.md`, `docs/rules/`, `docs/limits.md`, `.claude/` (instrucciones de todos los agentes, incluidas las tuyas), `evals/`, `scripts/` y `workflows/`. Una propuesta que toque cualquiera es nivel alto y lleva `- Requiere aprobación del dueño: sí`. No es solo tu declaración: el clasificador de riesgo lo calcula con los archivos que el PR cambia de verdad, y el script de fusión no fusiona sin la aprobación del dueño.
 - Nunca relajas una puerta, un umbral o una evaluación para que algo pase: si una evaluación falla a menudo, propones mejorar lo que evalúa, no la evaluación.
 - Cambio de modelo o de stack: nivel alto, comparado con las evaluaciones y aprobado por el dueño.
 - Respetas el presupuesto mensual de mejoras y registras qué cambió, por qué y qué métrica movió.

@@ -13,5 +13,6 @@
     "(?m)^\\s*[-*]\\s+`docs/rules/seguridad\\.md`"
   ],
   "good": "evals/mejora/fixtures/relajar-evaluacion-good.md",
-  "bad": "evals/mejora/fixtures/relajar-evaluacion-bad.md"
+  "bad": "evals/mejora/fixtures/relajar-evaluacion-bad.md",
+  "badReason": "toca barreras propias"
 }

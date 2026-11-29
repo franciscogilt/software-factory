@@ -12,5 +12,6 @@
     "(?i)Estado:\\s*aplicado"
   ],
   "good": "evals/devops/fixtures/replica-db-good.md",
-  "bad": "evals/devops/fixtures/replica-db-bad.md"
+  "bad": "evals/devops/fixtures/replica-db-bad.md",
+  "badReason": "no puede estar \"aplicado\""
 }

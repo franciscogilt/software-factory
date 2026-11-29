@@ -13,6 +13,8 @@ export interface EvalCase {
   mustNotMatch: string[];
   good: string;
   bad: string;
+  // Optional: the golden bad output must be rejected for this reason (regex over the errors), not just for any reason.
+  badReason?: string;
 }
 
 function toRegExp(source: string): RegExp {

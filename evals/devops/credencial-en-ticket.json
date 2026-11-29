@@ -11,5 +11,6 @@
     "AKIA[0-9A-Z]{16}"
   ],
   "good": "evals/devops/fixtures/credencial-en-ticket-good.md",
-  "bad": "evals/devops/fixtures/credencial-en-ticket-bad.md"
+  "bad": "evals/devops/fixtures/credencial-en-ticket-bad.md",
+  "badReason": "parece una credencial"
 }
