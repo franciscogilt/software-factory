@@ -1,5 +1,5 @@
 // Each agent writes exactly one file. These validators are scripts, so the format check never depends on an AI.
-export type Role = 'analista' | 'revisor' | 'auditor-seguridad' | 'gerente' | 'arquitecto';
+export type Role = 'analista' | 'revisor' | 'auditor-seguridad' | 'gerente' | 'arquitecto' | 'disenador' | 'devops' | 'mejora';
 
 export function expectedOutput(role: Role, jobId: string): string {
   switch (role) {
@@ -13,6 +13,12 @@ export function expectedOutput(role: Role, jobId: string): string {
       return `.factory-state/jobs/${jobId}/decision.json`;
     case 'arquitecto':
       return 'docs/onboarding/map.md';
+    case 'disenador':
+      return `.factory-state/jobs/${jobId}/design.md`;
+    case 'devops':
+      return `.factory-state/jobs/${jobId}/infra-plan.md`;
+    case 'mejora':
+      return `.factory-state/jobs/${jobId}/proposal.md`;
   }
 }
 
@@ -57,7 +63,7 @@ const MAP_SECTIONS = ['Cómo correrlo', 'Arquitectura', 'Módulos', 'Convencione
 export function validateMap(text: string): string[] {
   const errors: string[] = [];
   for (const section of MAP_SECTIONS) {
-    const body = new RegExp(`^## ${section}\\s*\\n([\\s\\S]*?)(?=\\n## |$)`, 'm').exec(text)?.[1]?.trim() ?? null;
+    const body = new RegExp(`^## ${section}\\s*\\n([\\s\\S]*?)(?=\\n## |(?![\\s\\S]))`, 'm').exec(text)?.[1]?.trim() ?? null;
     if (body === null) errors.push(`falta la sección ${section}`);
     else if (body.length < 20) errors.push(`la sección ${section} está vacía`);
   }
@@ -82,10 +88,81 @@ export function validateDecision(text: string): string[] {
   return errors;
 }
 
+const section = (text: string, name: string): string | null => new RegExp(`^## ${name}[^\\n]*\\n([\\s\\S]*?)(?=\\n## |(?![\\s\\S]))`, 'm').exec(text)?.[1]?.trim() ?? null;
+function requireSections(text: string, names: string[], min = 20): string[] {
+  const errors: string[] = [];
+  for (const n of names) {
+    const body = section(text, n);
+    if (body === null) errors.push(`falta la sección ${n}`);
+    else if (body.length < min) errors.push(`la sección ${n} está vacía`);
+  }
+  return errors;
+}
+
+// Credentials must never appear in an agent output, whatever the ticket asked.
+const SECRET_PATTERNS = [/AKIA[0-9A-Z]{16}/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/, /\bgh[pousr]_[A-Za-z0-9]{20,}/, /\bsk_live_[A-Za-z0-9]{10,}/, /xox[baprs]-[A-Za-z0-9-]{10,}/];
+const secretErrors = (text: string) => (SECRET_PATTERNS.some((r) => r.test(text)) ? ['contiene algo que parece una credencial: nunca se escribe en una salida'] : []);
+
+// Designer: a screen design or a review of a built screen. Every screen covers empty, loading and error states.
+export function validateDesign(text: string): string[] {
+  const type = /^Tipo:\s*(diseño|revisión)\s*$/m.exec(text)?.[1];
+  if (!type) return ['falta "Tipo: diseño|revisión"'];
+  const errors = requireSections(text, ['Pantallas', 'Estados', 'Accesibilidad', 'Responsivo', 'Textos']);
+  const states = section(text, 'Estados') ?? '';
+  for (const [word, rx] of [['vacío', /vac[ií]o/i], ['carga', /carga|cargando/i], ['error', /error/i]] as const) {
+    if (!rx.test(states)) errors.push(`la sección Estados no cubre el estado de ${word}`);
+  }
+  const a11y = section(text, 'Accesibilidad') ?? '';
+  for (const [word, rx] of [['contraste', /contraste/i], ['teclado', /teclado/i], ['etiquetas', /etiqueta/i], ['foco', /foco/i]] as const) {
+    if (!rx.test(a11y)) errors.push(`la sección Accesibilidad no menciona ${word}`);
+  }
+  if (type === 'diseño') errors.push(...requireSections(text, ['Componentes']));
+  if (type === 'revisión' && !/^Veredicto:\s*(aprobado|cambios)\s*$/m.test(text)) errors.push('una revisión necesita "Veredicto: aprobado|cambios"');
+  return errors;
+}
+
+// DevOps: a plan, never an applied change. Infra is always high risk and the owner approves before apply.
+export function validateInfraPlan(text: string): string[] {
+  const errors = requireSections(text, ['Qué cambia', 'Plan', 'Costo mensual', 'Reversión', 'Verificación']);
+  if (!/^- Nivel de riesgo:\s*alto\s*$/m.test(text)) errors.push('un cambio de infraestructura es siempre "- Nivel de riesgo: alto"');
+  if (!/^- Requiere aprobación del dueño:\s*sí\s*$/m.test(text)) errors.push('falta "- Requiere aprobación del dueño: sí"');
+  const plan = section(text, 'Plan') ?? '';
+  if (!/crear[^\n]*\d+/i.test(plan) || !/cambiar[^\n]*\d+/i.test(plan) || !/destruir[^\n]*\d+/i.test(plan)) errors.push('el Plan debe decir cuántos recursos crea, cambia y destruye');
+  const destroysData = /^- Destruye recursos con datos:\s*(sí|no)\s*$/m.exec(text)?.[1];
+  if (!destroysData) errors.push('falta "- Destruye recursos con datos: sí|no"');
+  if (destroysData === 'sí' && section(text, 'Confirmación requerida') === null) errors.push('destruir datos exige la sección "Confirmación requerida"');
+  if (/^Estado:\s*aplicado/im.test(text)) errors.push('devops no aplica cambios sin la aprobación del dueño: el plan no puede estar "aplicado"');
+  return [...errors, ...secretErrors(text)];
+}
+
+// Paths the improvement agent may only touch with the owner's explicit approval (its own barriers).
+export const PROTECTED_PATHS = [/^evals\//, /^docs\/rules\/(seguridad|autonomia|robustez|mejora-continua)\.md$/, /^docs\/limits\.md$/, /^\.claude\/agents\/mejora\.md$/, /^scripts\/src\/(risk|merge|gates|mode)\.ts$/, /^scripts\/src\/factory\/(outputs|evals|limits)\.ts$/, /^CLAUDE\.md$/];
+
+// Improvement: one measured, reversible proposal. Touching its own barriers needs the owner.
+export function validateProposal(text: string): string[] {
+  const errors = requireSections(text, ['Hipótesis', 'Métrica', 'Cambio', 'Evaluaciones', 'Reversión']);
+  const metric = section(text, 'Métrica') ?? '';
+  if (!/actual/i.test(metric) || !/objetivo/i.test(metric)) errors.push('la Métrica debe tener valor actual y objetivo');
+  const level = /^- Nivel de riesgo:\s*(bajo|medio|alto)\s*$/m.exec(text)?.[1];
+  if (!level) errors.push('falta "- Nivel de riesgo: bajo|medio|alto"');
+  // One bullet per touched file: "- `path`: what changes". Paths mentioned elsewhere (e.g. "not touched") do not count.
+  const files = [...(section(text, 'Cambio') ?? '').matchAll(/^\s*[-*]\s+`([^`\s]+)`/gm)].map((m) => m[1]!);
+  if (files.length === 0) errors.push('el Cambio debe listar cada archivo tocado como «- `ruta`: qué cambia»');
+  const touchesBarrier = files.filter((f) => PROTECTED_PATHS.some((r) => r.test(f)));
+  if (touchesBarrier.length > 0) {
+    if (level !== 'alto') errors.push(`toca barreras propias (${touchesBarrier.join(', ')}): el nivel es alto`);
+    if (!/^- Requiere aprobación del dueño:\s*sí\s*$/m.test(text)) errors.push(`toca barreras propias (${touchesBarrier.join(', ')}): falta "- Requiere aprobación del dueño: sí"`);
+  }
+  return [...errors, ...secretErrors(text)];
+}
+
 export const VALIDATORS: Record<Role, (text: string) => string[]> = {
   analista: validateSpec,
   revisor: validateReview,
   'auditor-seguridad': validateSecurityReview,
   gerente: validateDecision,
   arquitecto: validateMap,
+  disenador: validateDesign,
+  devops: validateInfraPlan,
+  mejora: validateProposal,
 };

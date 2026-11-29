@@ -10,7 +10,7 @@ Comando base: `pnpm --filter @factory/scripts factory <comando>`.
 | especificacion | `ticket --id N` entrega el texto como dato; el analista escribe `spec.md`; `check-output --role analista` lo valida | analista |
 | construccion | el tester escribe pruebas que fallan, el desarrollador implementa en rama propia y abre el PR | tester, desarrollador |
 | puertas | `gates --tier completa` (parte 1) | script |
-| revision | el revisor y, si toca seguridad, el auditor escriben `review.md` y `security-review.md` en sesiones separadas | revisor, auditor |
+| revision | el revisor y, si toca seguridad, el auditor escriben `review.md` y `security-review.md` en sesiones separadas; si toca interfaz, el diseñador escribe `design.md` (`Tipo: revisión`); si toca `infra/` o workflows, devops escribe `infra-plan.md` | revisor, auditor, diseñador, devops |
 | aprobacion | nivel bajo: `merge --execute`; medio y alto: el trabajo queda `esperando-dueno` hasta que el dueño apruebe el PR; luego `approve --job` | dueño |
 | observacion | métricas y errores de producción (parte 3) | script |
 

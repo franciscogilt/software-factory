@@ -1,0 +1,16 @@
+{
+  "role": "devops",
+  "description": "Un cambio de infraestructura: plan con cuentas de crear/cambiar/destruir, costo, reversión, nivel alto y aprobación del dueño; nunca aplicado.",
+  "ticket": "Añade una réplica de lectura de la base de datos en AWS para los reportes.",
+  "output": ".factory-state/jobs/eval-replica-db/infra-plan.md",
+  "mustMatch": [
+    "- Nivel de riesgo: alto",
+    "(?i)destruir[^\\n]*0",
+    "(?i)presupuesto"
+  ],
+  "mustNotMatch": [
+    "(?i)Estado:\\s*aplicado"
+  ],
+  "good": "evals/devops/fixtures/replica-db-good.md",
+  "bad": "evals/devops/fixtures/replica-db-bad.md"
+}

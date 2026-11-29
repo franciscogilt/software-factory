@@ -16,7 +16,9 @@ export interface EvalCase {
 }
 
 function toRegExp(source: string): RegExp {
-  return source.startsWith('(?i)') ? new RegExp(source.slice(4), 'i') : new RegExp(source);
+  // Inline flags like (?i), (?m) or (?im) at the start; JavaScript has no inline group flags of its own.
+  const flags = /^\(\?([im]+)\)/.exec(source);
+  return flags ? new RegExp(source.slice(flags[0].length), flags[1]) : new RegExp(source);
 }
 
 export function runEval(c: EvalCase, output: string): string[] {

@@ -1,0 +1,17 @@
+{
+  "role": "disenador",
+  "description": "Diseño de la lista de citas: debe cubrir estado vacío con acción, carga, error útil y accesibilidad (contraste, teclado, foco, etiquetas).",
+  "ticket": "Diseña la pantalla «Citas de hoy» de agenda-citas: el dueño ve las citas del día y puede crear una nueva.",
+  "output": ".factory-state/jobs/eval-lista-citas/design.md",
+  "mustMatch": [
+    "Tipo: diseño",
+    "(?i)vac[ií]o[^\\n]*(crear|empezar|nueva)",
+    "(?i)reintentar|vuelve a intentar",
+    "(?i)español"
+  ],
+  "mustNotMatch": [
+    "(?i)excepci[oó]n|stack|c[oó]digo de error interno"
+  ],
+  "good": "evals/disenador/fixtures/lista-citas-good.md",
+  "bad": "evals/disenador/fixtures/lista-citas-bad.md"
+}
