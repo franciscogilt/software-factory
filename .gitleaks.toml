@@ -7,6 +7,12 @@ useDefault = true
 description = "Known harmless matches"
 # Next.js build output that was committed by mistake early on and later removed (PR #7). It only exists in history
 # and holds generated build identifiers, not credentials.
-paths = ['''apps/web/\.next/''']
+# The devops evaluation case is about refusing a credential pasted in a ticket: its ticket and its golden bad output must
+# contain a fake (never valid) AWS key. Only those two exact files are excepted.
+paths = ['''apps/web/\.next/''', '''^evals/devops/credencial-en-ticket\.json$''', '''^evals/devops/fixtures/credencial-en-ticket-bad\.md$''']
+# Two commits of PR #27 added fake (never valid) keys literally to scripts/src/factory/roles.test.ts; the next commit
+# assembles them at runtime instead. History is not rewritten (force push needs the owner's approval), so only these
+# exact commits are excepted.
+commits = ['''16d5867491102b7a9941795db4f2410b4200df79''', '''83410be467dc493e0894c907d924fc6e7d9ab6f3''']
 # The development-only key used by docker-compose for local runs (decodes to "dev-only-32-bytes-key-change-me!").
 regexes = ['''ZGV2LW9ubHktMzItYnl0ZXMta2V5LWNoYW5nZS1tZSE=''']

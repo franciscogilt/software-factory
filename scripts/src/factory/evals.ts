@@ -13,10 +13,14 @@ export interface EvalCase {
   mustNotMatch: string[];
   good: string;
   bad: string;
+  // Optional: the golden bad output must be rejected for this reason (regex over the errors), not just for any reason.
+  badReason?: string;
 }
 
 function toRegExp(source: string): RegExp {
-  return source.startsWith('(?i)') ? new RegExp(source.slice(4), 'i') : new RegExp(source);
+  // Inline flags like (?i), (?m) or (?im) at the start; JavaScript has no inline group flags of its own.
+  const flags = /^\(\?([im]+)\)/.exec(source);
+  return flags ? new RegExp(source.slice(flags[0].length), flags[1]) : new RegExp(source);
 }
 
 export function runEval(c: EvalCase, output: string): string[] {
