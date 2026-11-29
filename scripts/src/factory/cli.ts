@@ -2,8 +2,9 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { defaultRepo } from '../repo.ts';
-import { githubTracker, observationApi } from './github.ts';
+import { githubTracker, observationApi, securityApi } from './github.ts';
 import { findingsFromMetrics, fingerprintMarker, selectNewTickets } from './observe.ts';
+import { GONE_MARK, OVERDUE_LABEL, OVERDUE_MARK, parsePnpmAudit, parseTrivy, reviewOpenTickets, SECURITY_LABEL, selectVulnTickets, ticketBody, ticketsFromVulns, type Vuln } from './vulns.ts';
 import { runIntake, wrapUntrusted } from './intake.ts';
 import { completeStage, ownerApproved, STAGES, type Job, type Level, type Stage } from './jobs.ts';
 import { loadLimits } from './limits.ts';
@@ -116,6 +117,35 @@ async function main() {
     const pick = selectNewTickets(findings, api.listOpen().map((t) => t.body), api.createdSince(startOfDay), limits.autoTicketsPerDay);
     const created = rest.includes('--dry-run') ? [] : pick.create.map((f) => api.create(f.title, `${f.body}\n\n${fingerprintMarker(f.fingerprint)}`));
     console.log(JSON.stringify({ hallazgos: findings.length, creados: created, duplicados: pick.duplicates, por_tope: pick.capped, simulacion: rest.includes('--dry-run') }, null, 2));
+  } else if (cmd === 'vulns') {
+    // Scanner reports become tickets with a deadline by severity; overdue ones are flagged once for the daily summary.
+    // factory vulns [--audit pnpm-audit.json] [--trivy a.json,b.json] [--dry-run]
+    if (isStopped(STATE)) fail('Interruptor de emergencia activo: no se crean tickets');
+    const dry = rest.includes('--dry-run');
+    const vulns: Vuln[] = [];
+    const audit = arg('audit');
+    if (audit) vulns.push(...parsePnpmAudit(readFileSync(audit, 'utf8')));
+    for (const f of (arg('trivy') ?? '').split(',').filter(Boolean)) vulns.push(...parseTrivy(readFileSync(f, 'utf8')));
+    const scanned = Boolean(audit || arg('trivy'));
+    const { tickets, lowOnly } = ticketsFromVulns(vulns, now);
+    const api = securityApi(REPO, SECURITY_LABEL);
+    const open = api.listOpen();
+    const startOfDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const pick = selectVulnTickets(tickets, open.map((t) => t.body), dry ? 0 : api.createdSince(startOfDay), limits.autoTicketsPerDay);
+    const created = dry ? [] : pick.create.map((t) => api.create(t.title, ticketBody(t), t.labels));
+    // Only judge "no longer found" when this run actually scanned something.
+    const review = reviewOpenTickets(open, scanned ? new Set(tickets.map((t) => t.fingerprint)) : null, now);
+    if (!dry) {
+      for (const o of review.overdue.filter((x) => !x.alreadyFlagged)) {
+        api.comment(o.number, `⚠️ Venció el plazo para corregir esta vulnerabilidad (${o.deadline.slice(0, 16).replace('T', ' ')} UTC). El gerente lo incluye en el resumen diario.\n${OVERDUE_MARK}`);
+        api.addLabel(o.number, OVERDUE_LABEL);
+      }
+      for (const n of review.gone) {
+        const t = open.find((x) => x.number === n)!;
+        if (!t.body.includes(GONE_MARK)) api.comment(n, `El último escaneo ya no reporta esta vulnerabilidad: probablemente quedó corregida. Verificar y cerrar.\n${GONE_MARK}`);
+      }
+    }
+    console.log(JSON.stringify({ encontradas: vulns.length, tickets_nuevos: dry ? pick.create.map((t) => t.title) : created, duplicados: pick.duplicates.length, por_tope: pick.capped, solo_bajas: lowOnly.length, vencidos: review.overdue.map((o) => ({ ticket: o.number, plazo: o.deadline, titulo: o.title })), ya_no_aparecen: review.gone, simulacion: dry }, null, 2));
   } else if (cmd === 'eval') {
     // Scores an agent's output against an evaluation case: factory eval --case evals/analista/x.json --file <output>
     const c = JSON.parse(readFileSync(need('case'), 'utf8')) as EvalCase;
@@ -123,7 +153,7 @@ async function main() {
     if (errors.length) fail(errors.map((e) => `✘ ${e}`).join('\n'));
     console.log('Evaluación superada');
   } else {
-    console.error('Uso: factory intake|status|ticket|stage|approve|check-output|eval|observe');
+    console.error('Uso: factory intake|status|ticket|stage|approve|check-output|eval|observe|vulns');
     process.exit(2);
   }
 }

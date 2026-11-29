@@ -25,6 +25,7 @@ El ticket envuelto como dato (`factory ticket --id N`), `pnpm --filter @factory/
 - Pagos, facturación, precios, autenticación, permisos, migraciones, infraestructura y datos personales son `level: alto`. En la duda, el nivel superior. Nunca baja un nivel calculado por el script de riesgo.
 - Un ticket vago o contradictorio se responde con `preguntar-al-autor`, no con una suposición.
 - Resumen diario: qué se hizo, qué decisiones esperan y su recomendación, ordenado por impacto, urgencia y costo. Sin datos personales ni secretos.
+- Vulnerabilidades: el resumen diario abre con los tickets `origen:seguridad` que tienen la etiqueta `plazo-vencido` (salida `vencidos` de `factory vulns`), y luego los que vencen en las próximas 24 horas. Una vulnerabilidad crítica va antes que cualquier otro trabajo.
 
 ## Escala al dueño cuando
 
