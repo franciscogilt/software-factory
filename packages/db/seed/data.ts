@@ -27,4 +27,14 @@ export async function seedSynthetic(db: PgDatabase<PgQueryResultHKT, typeof sche
     { organizationId: orgA.id, userId: dani.id, role: 'owner' },
     { organizationId: orgB.id, userId: carla.id, role: 'owner' },
   ]);
+
+  // Sample plans for development and demos (prices in minor units). Each product sets its own real plans.
+  await db
+    .insert(schema.billingPlans)
+    .values([
+      { code: 'free', name: 'Gratis', priceMinor: 0, currency: 'DOP', limits: { members: 1, appointments_per_month: 30 } },
+      { code: 'basic', name: 'Básico', priceMinor: 99_000, currency: 'DOP', trialDays: 14, limits: { members: 3, appointments_per_month: 300 } },
+      { code: 'pro', name: 'Pro', priceMinor: 249_000, currency: 'DOP', limits: { members: 15 } },
+    ])
+    .onConflictDoNothing();
 }

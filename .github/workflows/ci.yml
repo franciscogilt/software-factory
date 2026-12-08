@@ -22,6 +22,8 @@ jobs:
       - run: pnpm --filter @factory/web test
       - run: pnpm --filter @factory/db typecheck
       - run: pnpm --filter @factory/db test
+      - run: pnpm --filter @factory/billing typecheck
+      - run: pnpm --filter @factory/billing test
       - run: pnpm --filter @factory/jobs typecheck
       - run: pnpm --filter @factory/jobs test
       - run: pnpm --filter @factory/scripts typecheck

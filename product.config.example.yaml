@@ -23,7 +23,7 @@ ci: github-actions    # github-actions | azure-pipelines
 cloud: none           # none (Docker Compose, sin nube de pago) | aws | azure | gcp
 region: ""
 market: do
-payments: [azul, stripe]
+payments: [azul, stripe]   # disponibles hoy: simulated (Azul y Stripe cuando haya contrato); vacío = sin cobros
 data_kind: personal   # normal | personal | sensitive
 branding: own         # own | white-label
 autonomy: low-first   # nivel inicial de autonomía de agentes

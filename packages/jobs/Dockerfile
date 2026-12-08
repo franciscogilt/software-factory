@@ -7,6 +7,7 @@ WORKDIR /repo
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY scripts/bundle.mjs scripts/bundle.mjs
 COPY packages/db packages/db
+COPY packages/billing packages/billing
 COPY packages/jobs packages/jobs
 RUN pnpm install --frozen-lockfile --filter @factory/jobs...
 RUN cd packages/jobs && node ../../scripts/bundle.mjs src/worker.ts /out/worker.mjs
