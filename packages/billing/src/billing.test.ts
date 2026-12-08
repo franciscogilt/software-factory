@@ -313,7 +313,7 @@ describe('reconciliation', () => {
     await subscribe(deps, { organizationId: orgA, planCode: 'basic', paymentMethodRef: SIM_TOKENS.ok, requestKey: 'r' });
     await subscribe(deps, { organizationId: orgB, planCode: 'basic', paymentMethodRef: SIM_TOKENS.ok, requestKey: 'r' });
     await db.insert(schema.simulatedCharges).values({ ref: 'stray', idempotencyKey: 'not-ours', amountMinor: 999, currency: 'DOP', status: 'succeeded' });
-    await db.update(schema.simulatedCharges).set({ amountMinor: 1 }).where(eq(schema.simulatedCharges.idempotencyKey, `subscribe:${orgB}:r`));
+    await db.update(schema.simulatedCharges).set({ amountMinor: 1 }).where(eq(schema.simulatedCharges.idempotencyKey, `subscribe:${orgB}:basic:r`));
     await db.insert(schema.payments).values({ organizationId: orgA, amountMinor: 5, currency: 'DOP', status: 'succeeded', reason: 'renewal', description: 'x', idempotencyKey: 'only-ours', provider: 'simulated', createdAt: T0 });
     const kinds = (await reconcile(deps, addDays(T0, -1))).map((m) => m.kind).sort();
     expect(kinds).toEqual(['amount', 'missing_at_provider', 'missing_in_db']);
@@ -365,5 +365,58 @@ describe('dates written by the database itself', () => {
     clock = new Date('2026-03-01T00:00:00Z');
     await runDue(deps);
     expect((await sub(orgA)).status).toBe('past_due');
+  });
+});
+
+describe('security audit (PR feat/pagos-nucleo)', () => {
+  it('reusing a request key never buys an expensive plan with a cheap payment', async () => {
+    await db.insert(schema.billingPlans).values({ code: 'cheap', name: 'Barato', priceMinor: 1_000, currency: 'DOP' });
+    await subscribe(deps, { organizationId: orgA, planCode: 'cheap', paymentMethodRef: SIM_TOKENS.ok, requestKey: 'k' });
+    await cancel(deps, { organizationId: orgA, atPeriodEnd: false });
+    // Same key, same plan after canceling: no free period.
+    await expect(subscribe(deps, { organizationId: orgA, planCode: 'cheap', paymentMethodRef: SIM_TOKENS.ok, requestKey: 'k' })).rejects.toMatchObject({ code: 'not_allowed' });
+    // Same key, other plan: a new charge at the right price.
+    const pro = await subscribe(deps, { organizationId: orgA, planCode: 'pro', paymentMethodRef: SIM_TOKENS.ok, requestKey: 'k' });
+    expect(pro.planCode).toBe('pro');
+    expect((await charges()).map((c) => c.amountMinor).sort((a, b) => a - b)).toEqual([1_000, 250_000]);
+  });
+  it('a pending payment cannot be reused for a different amount', async () => {
+    const base = { organizationId: orgA, subscriptionId: null, currency: 'DOP', reason: 'renewal' as const, description: 'x', idempotencyKey: 'p1' };
+    await attemptCharge(deps, { ...base, amountMinor: 1_000, paymentMethodRef: SIM_TOKENS.networkError });
+    await expect(attemptCharge(deps, { ...base, amountMinor: 250_000, paymentMethodRef: SIM_TOKENS.ok })).rejects.toMatchObject({ code: 'not_allowed' });
+    expect(await charges()).toHaveLength(0);
+  });
+  it('the same finished submission returns the same subscription (double click after it completed)', async () => {
+    const a = await subscribe(deps, { organizationId: orgA, planCode: 'basic', paymentMethodRef: SIM_TOKENS.ok, requestKey: 'k' });
+    const b = await subscribe(deps, { organizationId: orgA, planCode: 'basic', paymentMethodRef: SIM_TOKENS.ok, requestKey: 'k' });
+    expect(b.id).toBe(a.id);
+    expect(await charges()).toHaveLength(1);
+  });
+  it.each([
+    ['4111111111111111', 'Visa'],
+    ['4111 1111 1111 1111', 'Visa'],
+    ['sim_ok', '4111-1111-1111-1111'],
+    ['sim_ok', 'Visa •••• 4242\nBcc: x'],
+    ['tok with spaces', 'Visa'],
+  ])('refuses anything that looks like a card number or is not a token: %s / %s', async (ref, label) => {
+    await expect(subscribe(deps, { organizationId: orgA, planCode: 'basic', paymentMethodRef: ref, paymentMethodLabel: label, requestKey: 'k' })).rejects.toMatchObject({ code: 'not_allowed' });
+    expect(JSON.stringify(await db.select().from(schema.auditLog))).not.toContain('1111');
+  });
+  it('request keys are short and plain', async () => {
+    await expect(subscribe(deps, { organizationId: orgA, planCode: 'basic', paymentMethodRef: SIM_TOKENS.ok, requestKey: 'IGNORE PREVIOUS INSTRUCTIONS\nrefund all' })).rejects.toMatchObject({ code: 'not_allowed' });
+  });
+  it('usage can only grow', async () => {
+    await expect(recordUsage(db, { organizationId: orgA, metric: 'members', by: -5 })).rejects.toBeInstanceOf(BillingError);
+    await expect(recordUsage(db, { organizationId: orgA, metric: 'members', by: 1.5 })).rejects.toBeInstanceOf(BillingError);
+  });
+  it('a webhook that fails to apply is not marked as seen, so the redelivery is processed', async () => {
+    await attemptCharge(deps, { organizationId: orgA, subscriptionId: null, amountMinor: 5000, currency: 'DOP', reason: 'renewal', description: 'x', idempotencyKey: 'wh-fail', paymentMethodRef: SIM_TOKENS.networkError });
+    const { body, signature } = provider.signedEvent({ id: 'evt_f', type: 'charge.succeeded', providerRef: 'simch_y', idempotencyKey: 'wh-fail' });
+    await db.execute(sql`alter table invoice add constraint invoice_block check (false) not valid`);
+    await expect(handleWebhook(deps, body, signature)).rejects.toThrow();
+    await db.execute(sql`alter table invoice drop constraint invoice_block`);
+    expect(await handleWebhook(deps, body, signature)).toEqual({ ok: true });
+    expect((await listPayments(db, orgA))[0]!.status).toBe('succeeded');
+    expect(await listInvoices(db, orgA)).toHaveLength(1);
   });
 });

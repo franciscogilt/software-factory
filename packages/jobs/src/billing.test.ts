@@ -90,3 +90,10 @@ describe('background runs', () => {
     expect(await emails()).toEqual([]);
   });
 });
+
+describe('simulated provider in production', () => {
+  it('is refused unless explicitly allowed (staging and demos only)', () => {
+    expect(() => createProvider(db, { BILLING_PROVIDER: 'simulated', BILLING_WEBHOOK_SECRET: 's', NODE_ENV: 'production' })).toThrow(/refused in production/);
+    expect(createProvider(db, { BILLING_PROVIDER: 'simulated', BILLING_WEBHOOK_SECRET: 's', NODE_ENV: 'production', BILLING_ALLOW_SIMULATED: 'yes' })?.name).toBe('simulated');
+  });
+});

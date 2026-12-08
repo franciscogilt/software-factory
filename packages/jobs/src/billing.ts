@@ -12,6 +12,11 @@ export function createProvider(db: AnyPgDb, env: NodeJS.ProcessEnv): PaymentProv
   if (!name) return null;
   if (name === 'simulated') {
     if (!env.BILLING_WEBHOOK_SECRET) throw new Error('BILLING_WEBHOOK_SECRET is required');
+    // The simulated provider accepts test tokens, so in production it would give the service away for free.
+    // Staging and demos opt in explicitly; production never sets this.
+    if (env.NODE_ENV === 'production' && env.BILLING_ALLOW_SIMULATED !== 'yes') {
+      throw new Error('BILLING_PROVIDER=simulated is refused in production (set BILLING_ALLOW_SIMULATED=yes only for staging or demos)');
+    }
     return new SimulatedProvider(db, env.BILLING_WEBHOOK_SECRET);
   }
   // Azul and Stripe adapters plug in here once there is a contract and test credentials.
