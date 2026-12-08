@@ -18,7 +18,11 @@ Código en `scripts/src/factory/vulns.ts` y comando `factory vulns`. Cumple la r
 - Cada ticket lleva el plazo, dónde está, la versión que lo corrige (o que no hay corrección: decide el dueño) y el enlace al aviso (solo `https://`). El texto del escáner se trata como dato: sin saltos de línea y con `<` y `>` escapados (no se puede falsificar un marcador), y el ticket lo dice.
 - **Plazos vencidos:** se comenta una vez y se añade la etiqueta `plazo-vencido`; el gerente los pone al principio del resumen diario.
 - **Ya no aparece:** si el último escaneo deja de reportarlo, se comenta una vez y se añade la etiqueta `ya-no-aparece` («probablemente quedó corregida: verificar y cerrar»). Nunca se cierra solo.
-- **Cerrado sin corregir:** si vuelve a aparecer, el ticket nuevo conserva el plazo original y lo dice.
+- **Cerrado como «no se hará»:** si vuelve a aparecer, el ticket nuevo conserva el plazo original y lo dice. Si se cerró como resuelto y reaparece, es un problema nuevo con plazo nuevo.
+- **La gravedad sube** (por ejemplo, de media a crítica): el ticket abierto cambia de etiqueta, su plazo se acorta y se comenta.
+- **Reaparece** tras marcarse `ya-no-aparece`: se quita la etiqueta y se comenta.
+- **Críticas retenidas por el tope o hallazgos descartados:** el job termina en rojo para que GitHub avise al dueño.
+- Una sola ejecución a la vez (`concurrency`).
 - **Informe roto:** un informe de pnpm audit o de Trivy con error o ilegible detiene la ejecución: nunca se toma como «nada encontrado».
 - Los hallazgos sin identificador o sin paquete se cuentan en la salida (`descartadas_sin_id`).
 - Se leen todas las páginas de tickets, no solo los primeros 100.

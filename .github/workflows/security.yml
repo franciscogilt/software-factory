@@ -37,6 +37,9 @@ jobs:
     # Every finding becomes a `factory` ticket with a deadline by severity (critical 24 h, high 7 days, medium 30 days);
     # tickets past their deadline are flagged for the daily summary. Only this scheduled/manual job may write issues.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    concurrency:
+      group: security-tickets # one run at a time: two runs together could create the same ticket twice
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: read

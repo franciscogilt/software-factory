@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { securityApi } from './github.ts';
-import { CRITICAL_SAFETY_CAP, deadlinesOf, GONE_LABEL, OVERDUE_LABEL, parsePnpmAudit, parseTrivy, reviewOpenTickets, selectVulnTickets, ticketBody, ticketsFromVulns, type Vuln } from './vulns.ts';
+import { CRITICAL_SAFETY_CAP, deadlinesOf, escalations, GONE_LABEL, OVERDUE_LABEL, parsePnpmAudit, parseTrivy, reviewOpenTickets, selectVulnTickets, ticketBody, ticketsFromVulns, type Vuln } from './vulns.ts';
 
 const NOW = new Date('2026-11-29T12:00:00Z');
 const audit = JSON.stringify({
@@ -144,9 +144,13 @@ describe('review fixes (after PR #28)', () => {
   it('a ticket closed without a fix keeps its original deadline when it comes back', () => {
     const [v] = parseTrivy(t('x'));
     const old = ticketsFromVulns([v!], new Date('2026-11-01T00:00:00Z')).tickets[0]!;
-    const again = ticketsFromVulns([v!], NOW, deadlinesOf([ticketBody(old)])).tickets[0]!;
+    const again = ticketsFromVulns([v!], NOW, deadlinesOf([{ body: ticketBody(old), reason: 'not_planned' }])).tickets[0]!;
     expect(again.deadline).toBe('2026-11-02T00:00:00.000Z');
     expect(again.body).toContain('Reabierto');
+    // A ticket closed as fixed that comes back is a new problem: fresh deadline, no "reopened" claim.
+    const fresh = ticketsFromVulns([v!], NOW, deadlinesOf([{ body: ticketBody(old), reason: 'completed' }])).tickets[0]!;
+    expect(fresh.deadline).toBe('2026-11-30T12:00:00.000Z');
+    expect(fresh.body).not.toContain('Reabierto');
   });
   it('criticals stop at a safety cap so one run cannot open thousands of issues', () => {
     const many = Array.from({ length: 40 }, (_, i) => parseTrivy(t('x', { VulnerabilityID: `CVE-${i}` }))[0]!);
@@ -171,5 +175,32 @@ describe('review fixes (after PR #28)', () => {
     };
     expect(securityApi('o/r', 'origen:seguridad', run).listOpen()).toHaveLength(207);
     expect(pages).toEqual([1, 2, 3]);
+  });
+});
+
+describe('second review round', () => {
+  const t = (sev: string, title = 'x') => JSON.stringify({ SchemaVersion: 2, Results: [{ Target: 'x', Vulnerabilities: [{ VulnerabilityID: 'CVE-7', PkgName: 'p', Severity: sev, Title: title }] }] });
+  it('an advisory that gets worse moves the open ticket to the new severity and the shorter deadline', () => {
+    const medium = ticketsFromVulns(parseTrivy(t('MEDIUM')), new Date('2026-11-28T12:00:00Z')).tickets[0]!;
+    const open = [{ number: 5, title: 'x', body: ticketBody(medium), labels: medium.labels }];
+    const critical = ticketsFromVulns(parseTrivy(t('CRITICAL')), NOW).tickets;
+    const [e] = escalations(open, critical);
+    expect(e).toMatchObject({ number: 5, from: 'media', to: 'critica', deadline: '2026-11-30T12:00:00.000Z' });
+    expect(e!.body.match(/factory-deadline:/g)).toHaveLength(1);
+    expect(e!.body).toContain('factory-deadline:2026-11-30T12:00:00.000Z');
+    expect(escalations(open, ticketsFromVulns(parseTrivy(t('MEDIUM')), NOW).tickets)).toEqual([]); // same severity: nothing
+  });
+  it('a ticket flagged as gone that is found again loses the label', () => {
+    const { tickets } = ticketsFromVulns(parseTrivy(t('HIGH')), NOW);
+    const open = [{ number: 3, title: 'x', body: ticketBody(tickets[0]!), labels: [GONE_LABEL] }];
+    expect(reviewOpenTickets(open, new Set([tickets[0]!.fingerprint]), NOW).reappeared).toEqual([3]);
+  });
+  it('advisories: null is a broken report', () => {
+    expect(() => parsePnpmAudit(JSON.stringify({ advisories: null, metadata: {} }))).toThrow();
+  });
+  it('titles show the scanner text as is (plain text), bodies keep it escaped', () => {
+    const tk = ticketsFromVulns(parseTrivy(t('HIGH', 'Bypass when a < b & c > d')), NOW).tickets[0]!;
+    expect(tk.title).toContain('a < b & c > d');
+    expect(tk.body).not.toContain('a < b');
   });
 });
