@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { defaultRepo } from '../repo.ts';
 import { githubTracker, observationApi, securityApi } from './github.ts';
 import { findingsFromMetrics, fingerprintMarker, selectNewTickets } from './observe.ts';
-import { GONE_MARK, OVERDUE_LABEL, OVERDUE_MARK, parsePnpmAudit, parseTrivy, reviewOpenTickets, SECURITY_LABEL, selectVulnTickets, ticketBody, ticketsFromVulns, type Vuln } from './vulns.ts';
+import { deadlinesOf, GONE_LABEL, OVERDUE_LABEL, OVERDUE_MARK, parsePnpmAudit, parseTrivy, reviewOpenTickets, SECURITY_LABEL, selectVulnTickets, ticketBody, ticketsFromVulns, type Vuln } from './vulns.ts';
 import { runIntake, wrapUntrusted } from './intake.ts';
 import { completeStage, ownerApproved, STAGES, type Job, type Level, type Stage } from './jobs.ts';
 import { loadLimits } from './limits.ts';
@@ -127,8 +127,8 @@ async function main() {
     if (audit) vulns.push(...parsePnpmAudit(readFileSync(audit, 'utf8')));
     for (const f of (arg('trivy') ?? '').split(',').filter(Boolean)) vulns.push(...parseTrivy(readFileSync(f, 'utf8')));
     const scanned = Boolean(audit || arg('trivy'));
-    const { tickets, lowOnly } = ticketsFromVulns(vulns, now);
     const api = securityApi(REPO, SECURITY_LABEL);
+    const { tickets, lowOnly, dropped } = ticketsFromVulns(vulns, now, deadlinesOf(api.listClosedBodies()));
     const open = api.listOpen();
     const startOfDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
     const pick = selectVulnTickets(tickets, open.map((t) => t.body), dry ? 0 : api.createdSince(startOfDay), limits.autoTicketsPerDay);
@@ -141,11 +141,11 @@ async function main() {
         api.addLabel(o.number, OVERDUE_LABEL);
       }
       for (const n of review.gone) {
-        const t = open.find((x) => x.number === n)!;
-        if (!t.body.includes(GONE_MARK)) api.comment(n, `El último escaneo ya no reporta esta vulnerabilidad: probablemente quedó corregida. Verificar y cerrar.\n${GONE_MARK}`);
+        api.comment(n, 'El último escaneo ya no reporta esta vulnerabilidad: probablemente quedó corregida. Verificar y cerrar.');
+        api.addLabel(n, GONE_LABEL);
       }
     }
-    console.log(JSON.stringify({ encontradas: vulns.length, tickets_nuevos: dry ? pick.create.map((t) => t.title) : created, duplicados: pick.duplicates.length, por_tope: pick.capped, solo_bajas: lowOnly.length, vencidos: review.overdue.map((o) => ({ ticket: o.number, plazo: o.deadline, titulo: o.title })), ya_no_aparecen: review.gone, simulacion: dry }, null, 2));
+    console.log(JSON.stringify({ encontradas: vulns.length, tickets_nuevos: dry ? pick.create.map((t) => t.title) : created, duplicados: pick.duplicates.length, por_tope: pick.capped, solo_bajas: lowOnly.length, descartadas_sin_id: dropped, vencidos: review.overdue.map((o) => ({ ticket: o.number, plazo: o.deadline, titulo: o.title })), ya_no_aparecen: review.gone, simulacion: dry }, null, 2));
   } else if (cmd === 'eval') {
     // Scores an agent's output against an evaluation case: factory eval --case evals/analista/x.json --file <output>
     const c = JSON.parse(readFileSync(need('case'), 'utf8')) as EvalCase;
