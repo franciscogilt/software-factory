@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { defaultRepo } from '../repo.ts';
 import { githubTracker, observationApi, securityApi } from './github.ts';
 import { findingsFromMetrics, fingerprintMarker, selectNewTickets } from './observe.ts';
-import { GONE_MARK, OVERDUE_LABEL, OVERDUE_MARK, parsePnpmAudit, parseTrivy, reviewOpenTickets, SECURITY_LABEL, selectVulnTickets, ticketBody, ticketsFromVulns, type Vuln } from './vulns.ts';
+import { deadlinesOf, escalations, GONE_LABEL, OVERDUE_LABEL, OVERDUE_MARK, parsePnpmAudit, parseTrivy, reviewOpenTickets, SECURITY_LABEL, selectVulnTickets, ticketBody, ticketsFromVulns, type Vuln } from './vulns.ts';
 import { runIntake, wrapUntrusted } from './intake.ts';
 import { completeStage, ownerApproved, STAGES, type Job, type Level, type Stage } from './jobs.ts';
 import { loadLimits } from './limits.ts';
@@ -127,25 +127,42 @@ async function main() {
     if (audit) vulns.push(...parsePnpmAudit(readFileSync(audit, 'utf8')));
     for (const f of (arg('trivy') ?? '').split(',').filter(Boolean)) vulns.push(...parseTrivy(readFileSync(f, 'utf8')));
     const scanned = Boolean(audit || arg('trivy'));
-    const { tickets, lowOnly } = ticketsFromVulns(vulns, now);
     const api = securityApi(REPO, SECURITY_LABEL);
+    const { tickets, lowOnly, dropped } = ticketsFromVulns(vulns, now, deadlinesOf(api.listClosed()));
     const open = api.listOpen();
     const startOfDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
     const pick = selectVulnTickets(tickets, open.map((t) => t.body), dry ? 0 : api.createdSince(startOfDay), limits.autoTicketsPerDay);
     const created = dry ? [] : pick.create.map((t) => api.create(t.title, ticketBody(t), t.labels));
     // Only judge "no longer found" when this run actually scanned something.
     const review = reviewOpenTickets(open, scanned ? new Set(tickets.map((t) => t.fingerprint)) : null, now);
+    const worse = escalations(open, tickets);
     if (!dry) {
+      for (const e of worse) {
+        api.updateBody(e.number, e.body);
+        api.addLabel(e.number, `severidad:${e.to}`);
+        api.removeLabel(e.number, `severidad:${e.from}`);
+        api.comment(e.number, `⚠️ La gravedad subió de ${e.from} a ${e.to}: el nuevo plazo es ${e.deadline.slice(0, 16).replace('T', ' ')} UTC.`);
+      }
+      for (const n of review.reappeared) {
+        api.removeLabel(n, GONE_LABEL);
+        api.comment(n, 'El escaneo vuelve a encontrar esta vulnerabilidad: sigue pendiente.');
+      }
       for (const o of review.overdue.filter((x) => !x.alreadyFlagged)) {
         api.comment(o.number, `⚠️ Venció el plazo para corregir esta vulnerabilidad (${o.deadline.slice(0, 16).replace('T', ' ')} UTC). El gerente lo incluye en el resumen diario.\n${OVERDUE_MARK}`);
         api.addLabel(o.number, OVERDUE_LABEL);
       }
       for (const n of review.gone) {
-        const t = open.find((x) => x.number === n)!;
-        if (!t.body.includes(GONE_MARK)) api.comment(n, `El último escaneo ya no reporta esta vulnerabilidad: probablemente quedó corregida. Verificar y cerrar.\n${GONE_MARK}`);
+        api.comment(n, 'El último escaneo ya no reporta esta vulnerabilidad: probablemente quedó corregida. Verificar y cerrar.');
+        api.addLabel(n, GONE_LABEL);
       }
     }
-    console.log(JSON.stringify({ encontradas: vulns.length, tickets_nuevos: dry ? pick.create.map((t) => t.title) : created, duplicados: pick.duplicates.length, por_tope: pick.capped, solo_bajas: lowOnly.length, vencidos: review.overdue.map((o) => ({ ticket: o.number, plazo: o.deadline, titulo: o.title })), ya_no_aparecen: review.gone, simulacion: dry }, null, 2));
+    console.log(JSON.stringify({ encontradas: vulns.length, tickets_nuevos: dry ? pick.create.map((t) => t.title) : created, duplicados: pick.duplicates.length, por_tope: pick.capped, solo_bajas: lowOnly.length, descartadas_sin_id: dropped, vencidos: review.overdue.map((o) => ({ ticket: o.number, plazo: o.deadline, titulo: o.title })), ya_no_aparecen: review.gone, reaparecen: review.reappeared, gravedad_subio: worse.map((e) => ({ ticket: e.number, de: e.from, a: e.to })), simulacion: dry }, null, 2));
+    // Held-back criticals or dropped findings must reach a person: the job goes red and GitHub notifies the owner.
+    const heldCriticals = pick.capped.filter((fp) => tickets.find((t) => t.fingerprint === fp)?.severity === 'critica');
+    if (heldCriticals.length > 0 || dropped > 0) {
+      console.error(`Atención: ${heldCriticals.length} críticas retenidas por el tope de seguridad y ${dropped} hallazgos sin id o paquete. Revisa los informes del escáner.`);
+      process.exitCode = 1;
+    }
   } else if (cmd === 'eval') {
     // Scores an agent's output against an evaluation case: factory eval --case evals/analista/x.json --file <output>
     const c = JSON.parse(readFileSync(need('case'), 'utf8')) as EvalCase;

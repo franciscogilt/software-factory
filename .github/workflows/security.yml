@@ -14,6 +14,8 @@ permissions:
 
 jobs:
   dependencies:
+    # The daily cron belongs to the `tickets` job; these scans stay weekly on schedule (and run on every PR and push).
+    if: github.event_name != 'schedule' || github.event.schedule == '17 6 * * 1'
     # Known vulnerabilities in production dependencies. High and critical block; the rest is reported.
     runs-on: ubuntu-latest
     steps:
@@ -35,6 +37,9 @@ jobs:
     # Every finding becomes a `factory` ticket with a deadline by severity (critical 24 h, high 7 days, medium 30 days);
     # tickets past their deadline are flagged for the daily summary. Only this scheduled/manual job may write issues.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    concurrency:
+      group: security-tickets # one run at a time: two runs together could create the same ticket twice
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -87,6 +92,8 @@ jobs:
         run: pnpm --silent --filter @factory/scripts factory vulns --audit pnpm-audit.json --trivy trivy-fs.json --dry-run
 
   secrets:
+    # The daily cron belongs to the `tickets` job; these scans stay weekly on schedule (and run on every PR and push).
+    if: github.event_name != 'schedule' || github.event.schedule == '17 6 * * 1'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -97,6 +104,8 @@ jobs:
           docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.21.2 detect --source /repo --redact --no-banner --verbose
 
   images:
+    # The daily cron belongs to the `tickets` job; these scans stay weekly on schedule (and run on every PR and push).
+    if: github.event_name != 'schedule' || github.event.schedule == '17 6 * * 1'
     # Vulnerabilities with a fix available in the built images, plus the software inventory (SBOM).
     runs-on: ubuntu-latest
     steps:
