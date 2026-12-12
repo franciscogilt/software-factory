@@ -1,5 +1,5 @@
 {
-  "id": "608c2acd-0ddc-4ef3-9208-2e09cbe64ad8",
+  "id": "c047b5f6-1349-45e3-92a9-297b8cdc7d67",
   "prevId": "59716bb2-0dbe-421a-a563-a02973bd2c64",
   "version": "7",
   "dialect": "postgresql",
@@ -513,6 +513,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'issued'"
+        },
         "issuedAt": {
           "name": "issuedAt",
           "type": "timestamp",
@@ -874,6 +881,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "targetPlanCode": {
+          "name": "targetPlanCode",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "description": {
           "name": "description",
           "type": "text",
@@ -978,6 +991,19 @@
             "id"
           ],
           "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "payment_targetPlanCode_billing_plan_code_fk": {
+          "name": "payment_targetPlanCode_billing_plan_code_fk",
+          "tableFrom": "payment",
+          "tableTo": "billing_plan",
+          "columnsFrom": [
+            "targetPlanCode"
+          ],
+          "columnsTo": [
+            "code"
+          ],
+          "onDelete": "no action",
           "onUpdate": "no action"
         }
       },
@@ -1262,6 +1288,27 @@
           "type": "timestamp",
           "primaryKey": false,
           "notNull": false
+        },
+        "anchorDay": {
+          "name": "anchorDay",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "chargeAttempt": {
+          "name": "chargeAttempt",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "upgradeAttempt": {
+          "name": "upgradeAttempt",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
         },
         "trialNoticeSentAt": {
           "name": "trialNoticeSentAt",
@@ -1752,6 +1799,7 @@
       "name": "subscription_status",
       "schema": "public",
       "values": [
+        "incomplete",
         "trialing",
         "active",
         "past_due",

@@ -23,7 +23,8 @@ export function createProvider(db: AnyPgDb, env: NodeJS.ProcessEnv): PaymentProv
   throw new Error(`Unknown BILLING_PROVIDER "${name}"`);
 }
 
-const fmtDate = (iso: string | number | null | undefined) => (typeof iso === 'string' ? new Date(iso).toLocaleDateString('es-DO', { timeZone: 'UTC', day: 'numeric', month: 'long', year: 'numeric' }) : '');
+const fmtDate = (iso: string | number | null | undefined, locale = 'es-DO') => (typeof iso === 'string' ? new Date(iso).toLocaleDateString(locale, { timeZone: 'UTC', day: 'numeric', month: 'long', year: 'numeric' }) : '');
+const fmtDateEn = (iso: string | number | null | undefined) => fmtDate(iso, 'en-US');
 const money = (amount: unknown, currency: unknown) => (typeof amount === 'number' && typeof currency === 'string' ? formatMoney(amount, currency) : '');
 
 // Short, plain notices in Spanish and English. They never carry card data (we never have it).
@@ -33,9 +34,9 @@ export function noticeEmail(n: Notice): { subject: string; text: string } {
     case 'payment_succeeded':
       return { subject: `Pago recibido · Factura ${d.invoice ?? ''} / Payment received`, text: `Recibimos tu pago de ${money(d.amount, d.currency)} por el plan ${d.plan ?? ''}. Tu factura es la ${d.invoice ?? ''} y está en el portal de facturación.\n\n---\n\nWe received your payment of ${money(d.amount, d.currency)}. Your invoice ${d.invoice ?? ''} is in the billing portal.` };
     case 'payment_failed':
-      return { subject: 'No pudimos cobrar tu suscripción / We could not charge your subscription', text: `No pudimos cobrar ${money(d.amount, d.currency)}. Lo intentaremos otra vez el ${fmtDate(d.nextRetry)}. Para evitar la interrupción del servicio, actualiza tu método de pago en el portal de facturación.\n\n---\n\nWe could not charge ${money(d.amount, d.currency)}. We will try again on ${d.nextRetry ?? ''}. Update your payment method in the billing portal to avoid an interruption.` };
+      return { subject: 'No pudimos cobrar tu suscripción / We could not charge your subscription', text: `No pudimos cobrar ${money(d.amount, d.currency)}. Lo intentaremos otra vez el ${fmtDate(d.nextRetry)}. Para evitar la interrupción del servicio, actualiza tu método de pago en el portal de facturación.\n\n---\n\nWe could not charge ${money(d.amount, d.currency)}. We will try again on ${fmtDateEn(d.nextRetry)}. Update your payment method in the billing portal to avoid an interruption.` };
     case 'trial_ending':
-      return { subject: 'Tu prueba gratis termina pronto / Your free trial ends soon', text: `Tu prueba gratis termina el ${fmtDate(d.trialEndsAt)}.${d.hasPaymentMethod ? ' Ese día haremos el primer cobro.' : ' Añade un método de pago en el portal de facturación para seguir usando el servicio.'}\n\n---\n\nYour free trial ends on ${d.trialEndsAt ?? ''}.${d.hasPaymentMethod ? ' We will make the first charge that day.' : ' Add a payment method in the billing portal to keep using the service.'}` };
+      return { subject: 'Tu prueba gratis termina pronto / Your free trial ends soon', text: `Tu prueba gratis termina el ${fmtDate(d.trialEndsAt)}.${d.hasPaymentMethod ? ' Ese día haremos el primer cobro.' : ' Añade un método de pago en el portal de facturación para seguir usando el servicio.'}\n\n---\n\nYour free trial ends on ${fmtDateEn(d.trialEndsAt)}.${d.hasPaymentMethod ? ' We will make the first charge that day.' : ' Add a payment method in the billing portal to keep using the service.'}` };
     case 'subscription_canceled':
       return { subject: 'Tu suscripción fue cancelada / Your subscription was canceled', text: `${d.reason === 'payment_failed' ? 'No pudimos cobrar tu suscripción tras varios intentos, así que quedó cancelada.' : 'Tu suscripción quedó cancelada, como pediste.'} Puedes volver cuando quieras desde el portal de facturación.\n\n---\n\n${d.reason === 'payment_failed' ? 'We could not charge your subscription after several attempts, so it was canceled.' : 'Your subscription was canceled, as you asked.'} You can come back any time from the billing portal.` };
     case 'plan_changed':
@@ -60,9 +61,20 @@ export function createNotifier(db: AnyPgDb): (n: Notice) => Promise<void> {
   };
 }
 
-export async function runBillingDue(deps: BillingDeps) {
+export async function runBillingDue(deps: BillingDeps, alertEmail?: string, now: Date = new Date()) {
   const summary = await runDue(deps);
-  if (Object.values(summary).some((v) => v > 0)) console.log(`billing: ${JSON.stringify(summary)}`);
+  const { refundNeeded, ...counts } = summary;
+  if (Object.values(counts).some((v) => v > 0) || refundNeeded.length > 0) console.log(`billing: ${JSON.stringify({ ...counts, refundNeeded: refundNeeded.length })}`);
+  // A person must act on these: a charge made after the customer canceled (refund it) or renewals that errored.
+  if (alertEmail && (refundNeeded.length > 0 || summary.errors > 0)) {
+    const lines = refundNeeded.map((r) => `- Reembolsar el pago ${r.paymentId} (organización ${r.organizationId}): se cobró después de que el cliente cancelara.`);
+    if (summary.errors > 0) lines.push(`- ${summary.errors} renovaciones fallaron por un error: ver la auditoría (billing.renewal_error).`);
+    await enqueue(deps.db, {
+      type: EMAIL_JOB,
+      payload: { to: alertEmail, subject: 'Alerta de facturación: requiere una acción', text: `La renovación de suscripciones necesita que alguien revise esto:\n\n${lines.join('\n')}` },
+      idempotencyKey: `billing-due-alert:${createHash('sha256').update(lines.join('|')).digest('hex').slice(0, 24)}:${now.toISOString().slice(0, 10)}`,
+    });
+  }
   return summary;
 }
 

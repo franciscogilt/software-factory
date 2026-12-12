@@ -1,6 +1,6 @@
 CREATE TYPE "public"."payment_status" AS ENUM('pending', 'succeeded', 'failed', 'refunded');--> statement-breakpoint
 CREATE TYPE "public"."plan_interval" AS ENUM('month', 'year');--> statement-breakpoint
-CREATE TYPE "public"."subscription_status" AS ENUM('trialing', 'active', 'past_due', 'canceled');--> statement-breakpoint
+CREATE TYPE "public"."subscription_status" AS ENUM('incomplete', 'trialing', 'active', 'past_due', 'canceled');--> statement-breakpoint
 CREATE TABLE "billing_event" (
 	"provider" text NOT NULL,
 	"eventId" text NOT NULL,
@@ -31,6 +31,7 @@ CREATE TABLE "invoice" (
 	"description" text NOT NULL,
 	"periodStart" timestamp,
 	"periodEnd" timestamp,
+	"status" text DEFAULT 'issued' NOT NULL,
 	"issuedAt" timestamp DEFAULT now() NOT NULL,
 	CONSTRAINT "invoice_number_unique" UNIQUE("number"),
 	CONSTRAINT "invoice_paymentId_unique" UNIQUE("paymentId")
@@ -44,6 +45,7 @@ CREATE TABLE "payment" (
 	"currency" text NOT NULL,
 	"status" "payment_status" DEFAULT 'pending' NOT NULL,
 	"reason" text NOT NULL,
+	"targetPlanCode" text,
 	"description" text NOT NULL,
 	"idempotencyKey" text NOT NULL,
 	"provider" text NOT NULL,
@@ -77,6 +79,9 @@ CREATE TABLE "subscription" (
 	"currentPeriodStart" timestamp NOT NULL,
 	"currentPeriodEnd" timestamp NOT NULL,
 	"trialEndsAt" timestamp,
+	"anchorDay" integer DEFAULT 1 NOT NULL,
+	"chargeAttempt" integer DEFAULT 0 NOT NULL,
+	"upgradeAttempt" integer DEFAULT 0 NOT NULL,
 	"trialNoticeSentAt" timestamp,
 	"cancelAtPeriodEnd" boolean DEFAULT false NOT NULL,
 	"canceledAt" timestamp,
@@ -102,6 +107,7 @@ ALTER TABLE "invoice" ADD CONSTRAINT "invoice_organizationId_organization_id_fk"
 ALTER TABLE "invoice" ADD CONSTRAINT "invoice_paymentId_payment_id_fk" FOREIGN KEY ("paymentId") REFERENCES "public"."payment"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "payment" ADD CONSTRAINT "payment_organizationId_organization_id_fk" FOREIGN KEY ("organizationId") REFERENCES "public"."organization"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "payment" ADD CONSTRAINT "payment_subscriptionId_subscription_id_fk" FOREIGN KEY ("subscriptionId") REFERENCES "public"."subscription"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "payment" ADD CONSTRAINT "payment_targetPlanCode_billing_plan_code_fk" FOREIGN KEY ("targetPlanCode") REFERENCES "public"."billing_plan"("code") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "subscription" ADD CONSTRAINT "subscription_organizationId_organization_id_fk" FOREIGN KEY ("organizationId") REFERENCES "public"."organization"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "subscription" ADD CONSTRAINT "subscription_planCode_billing_plan_code_fk" FOREIGN KEY ("planCode") REFERENCES "public"."billing_plan"("code") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "subscription" ADD CONSTRAINT "subscription_pendingPlanCode_billing_plan_code_fk" FOREIGN KEY ("pendingPlanCode") REFERENCES "public"."billing_plan"("code") ON DELETE no action ON UPDATE no action;--> statement-breakpoint

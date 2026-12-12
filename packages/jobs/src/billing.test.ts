@@ -64,7 +64,7 @@ describe('background runs', () => {
     const provider = new SimulatedProvider(db, 's');
     let clock = new Date('2026-01-31T12:00:00Z');
     const deps = { db, provider, notify: createNotifier(db), now: () => clock };
-    await subscribe(deps, { organizationId: org, planCode: 'basic', paymentMethodRef: SIM_TOKENS.ok, requestKey: 'r' });
+    await subscribe(deps, { organizationId: org, planCode: 'basic', paymentMethodRef: SIM_TOKENS.ok });
     clock = new Date('2026-02-28T12:00:00Z');
     expect((await runBillingDue(deps)).renewed).toBe(1);
     const receipt = (await emails()).find((e) => e.subject.includes('F-000002'));
@@ -88,6 +88,26 @@ describe('background runs', () => {
     const deps = { db, provider, notify: async () => {} };
     expect(await runReconciliation(deps, 'alertas@example.test')).toEqual([]);
     expect(await emails()).toEqual([]);
+  });
+});
+
+describe('alerts that need a person', () => {
+  it('a charge after cancellation is emailed to ALERT_EMAIL once a day', async () => {
+    const provider = new SimulatedProvider(db, 's');
+    let clock = new Date('2026-01-31T12:00:00Z');
+    await subscribe({ db, provider, notify: async () => {}, now: () => clock }, { organizationId: org, planCode: 'basic', paymentMethodRef: SIM_TOKENS.ok });
+    clock = new Date('2026-02-28T12:00:00Z');
+    const racing = { name: provider.name, charge: async (i: Parameters<typeof provider.charge>[0]) => { const r = await provider.charge(i); await db.update(schema.subscriptions).set({ status: 'canceled' }).where(eq(schema.subscriptions.organizationId, org)); return r; }, listCharges: provider.listCharges.bind(provider), verifyWebhook: provider.verifyWebhook.bind(provider) };
+    const deps = { db, provider: racing, notify: async () => {}, now: () => clock };
+    await runBillingDue(deps, 'alertas@example.test', clock);
+    const alerts = (await emails()).filter((e) => e.to === 'alertas@example.test');
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]!.text).toContain('Reembolsar');
+  });
+  it('English dates are human dates, not ISO strings', () => {
+    const e = noticeEmail({ organizationId: org, kind: 'payment_failed', data: { reason: 'x', nextRetry: '2026-03-01T00:00:00.000Z', amount: 100, currency: 'DOP' } });
+    expect(e.text).toContain('March 1, 2026');
+    expect(e.text).not.toContain('2026-03-01T');
   });
 });
 

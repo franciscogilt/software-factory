@@ -48,4 +48,8 @@ export function formatMoney(amountMinor: number, currency: string, locale = 'es-
 }
 
 export const invoiceNumber = (seq: number) => `F-${String(seq).padStart(6, '0')}`;
-export const monthKey = (d: Date) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+// Month of a date in the product's time zone (APP_TIMEZONE), so monthly limits reset at local midnight, not UTC.
+export function monthKey(d: Date, timeZone = 'UTC'): string {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit' }).formatToParts(d);
+  return `${parts.find((p) => p.type === 'year')!.value}-${parts.find((p) => p.type === 'month')!.value}`;
+}

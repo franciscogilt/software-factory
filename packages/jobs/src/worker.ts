@@ -38,7 +38,7 @@ while (!stop) {
   }
   if (billing && Date.now() - lastBilling >= 3_600_000) {
     lastBilling = Date.now();
-    await runBillingDue(billing).catch((error) => console.error('billing failed', error instanceof Error ? error.message : error));
+    await runBillingDue(billing, alertEmail).catch((error) => console.error('billing failed', error instanceof Error ? error.message : error));
   }
   if (billing && Date.now() - lastReconcile >= 86_400_000) {
     lastReconcile = Date.now();

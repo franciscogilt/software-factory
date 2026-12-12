@@ -30,20 +30,24 @@ No incluye: Azul ni Stripe reales (necesitan contrato y credenciales del dueño;
 
 - Dado un plan con prueba de 14 días, cuando una organización se suscribe, entonces queda `trialing` sin cobro y se renueva (cobra) al terminar la prueba.
 - Dado un plan sin prueba, cuando se suscribe con `sim_ok`, entonces se cobra el primer periodo, queda `active` y se emite una factura con número correlativo.
-- Dado un cobro que se repite con la misma clave de idempotencia (reintento del trabajo, doble clic, dos trabajadores a la vez), entonces existe **un solo cobro** en el proveedor y un solo pago y una sola factura.
+- Dado un cobro que se repite (reintento del trabajo, doble clic, dos pestañas, reenvío tras un error de red, dos trabajadores a la vez), entonces existe **un solo cobro** en el proveedor, un solo pago y una sola factura; la clave sale del servidor, no del navegador.
+- Dada una clave reutilizada para otro importe, plan u organización, entonces se rechaza.
+- Dado un plan de precio 0, entonces nunca se llama al proveedor (suscribir y renovar activan sin cobrar).
+- Dada una cancelación inmediata mientras se renueva, entonces la suscripción queda cancelada y, si se cobró, se alerta para reembolsar.
+- Dada una subida con la renovación vencida, entonces se rechaza; dada una subida pendiente, entonces se resuelve con su propio importe antes de otra.
 - Dado un error de red del proveedor, entonces el pago queda `pending` y el siguiente intento usa la misma clave: nunca se cobra dos veces.
 - Dado un cobro rechazado en la renovación, entonces la suscripción queda `past_due`, se avisa al cliente y se reintenta a 1, 3 y 7 días; si todos fallan, queda `canceled` y se avisa. Si un reintento sale bien, vuelve a `active` y avanza el periodo.
 - Dado un cambio a un plan más caro a mitad de periodo, entonces se cobra solo la diferencia prorrateada por los días que faltan y el plan cambia ya; si el cobro falla, el plan no cambia.
 - Dado un cambio a un plan más barato, entonces se aplica en la siguiente renovación, sin cobro ni reembolso.
 - Dado un webhook con firma inválida, entonces se rechaza; dado el mismo evento dos veces, entonces se procesa una sola vez.
 - Dada la conciliación diaria, cuando un cobro del proveedor no está en nuestros pagos, o difieren importe o estado, entonces se registra una alerta con la diferencia; sin diferencias, no hay alerta.
-- Dado un límite del plan, cuando el uso llega al 80% se marca «cerca del límite» y al 100% se niega; sin suscripción activa, rige el plan gratuito si existe y si no se niega.
+- Dado un límite del plan, cuando el uso llega al 80% se marca «cerca del límite» y al 100% se niega, también con peticiones simultáneas; sin suscripción activa, rige el plan gratuito si existe y si no se niega.
 - Dada cualquier consulta (pagos, facturas, suscripción), entonces está siempre filtrada por organización: un cliente nunca ve la facturación de otro.
 - Ningún número de tarjeta se guarda, registra ni envía.
 
 ## Flujo crítico nuevo
 
-`pago` (cobro de suscripción): métrica de éxito y fallo por cada cobro, alerta del monitor si la tasa de fallo supera el umbral, y alerta de conciliación.
+`payment` (cobro de suscripción): métrica de éxito, fallo de plataforma y rechazo del cliente por cada cobro, alerta del monitor si la tasa de fallo supera el umbral, y alerta de conciliación.
 
 ## Decisiones tomadas por el agente (revisables en el PR)
 

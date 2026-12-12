@@ -183,7 +183,8 @@ export const consents = pgTable('consent', {
 // Billing (optional module, enabled by product.config.yaml `payments`). Amounts are in minor units (cents).
 // Card numbers never reach these tables: only the provider's token and a display label.
 export const planIntervalEnum = pgEnum('plan_interval', ['month', 'year']);
-export const subscriptionStatusEnum = pgEnum('subscription_status', ['trialing', 'active', 'past_due', 'canceled']);
+// 'incomplete': created before its first charge settles, so two tabs or a resend share one charge. Grants no access.
+export const subscriptionStatusEnum = pgEnum('subscription_status', ['incomplete', 'trialing', 'active', 'past_due', 'canceled']);
 export const paymentStatusEnum = pgEnum('payment_status', ['pending', 'succeeded', 'failed', 'refunded']);
 
 export const billingPlans = pgTable('billing_plan', {
@@ -211,6 +212,11 @@ export const subscriptions = pgTable(
     currentPeriodStart: timestamp('currentPeriodStart', { mode: 'date' }).notNull(),
     currentPeriodEnd: timestamp('currentPeriodEnd', { mode: 'date' }).notNull(),
     trialEndsAt: timestamp('trialEndsAt', { mode: 'date' }),
+    // Day of month renewals keep (31 stays 31: Feb 28, Mar 31, Apr 30...).
+    anchorDay: integer('anchorDay').notNull().default(1),
+    // Attempt counters make each new try (after a decline) a new charge, while a resend of the same try is the same one.
+    chargeAttempt: integer('chargeAttempt').notNull().default(0),
+    upgradeAttempt: integer('upgradeAttempt').notNull().default(0),
     trialNoticeSentAt: timestamp('trialNoticeSentAt', { mode: 'date' }),
     cancelAtPeriodEnd: boolean('cancelAtPeriodEnd').notNull().default(false),
     canceledAt: timestamp('canceledAt', { mode: 'date' }),
@@ -235,6 +241,8 @@ export const payments = pgTable(
     currency: text('currency').notNull(),
     status: paymentStatusEnum('status').notNull().default('pending'),
     reason: text('reason').notNull(), // 'first_period' | 'renewal' | 'retry' | 'upgrade'
+    // What the payment buys: the plan it pays for. A settled payment applies exactly this, nothing read later.
+    targetPlanCode: text('targetPlanCode').references(() => billingPlans.code),
     description: text('description').notNull(),
     // One charge per key, whatever happens: double clicks, job retries, two workers at once.
     idempotencyKey: text('idempotencyKey').notNull().unique(),
@@ -249,7 +257,7 @@ export const payments = pgTable(
   (t) => [index('payment_org_idx').on(t.organizationId, t.createdAt)],
 );
 
-// Sequential invoice numbers (F-000001). Not a fiscal receipt: e-CF is a separate module.
+// Invoice numbers F-000001, increasing (a rolled-back insert can leave a gap). Not a fiscal receipt: e-CF is a separate module.
 export const invoices = pgTable('invoice', {
   seq: bigserial('seq', { mode: 'number' }).primaryKey(),
   number: text('number').notNull().unique(),
@@ -260,6 +268,7 @@ export const invoices = pgTable('invoice', {
   description: text('description').notNull(),
   periodStart: timestamp('periodStart', { mode: 'date' }),
   periodEnd: timestamp('periodEnd', { mode: 'date' }),
+  status: text('status').notNull().default('issued'), // 'issued' | 'refunded'
   issuedAt: timestamp('issuedAt', { mode: 'date' }).notNull().defaultNow(),
 });
 
