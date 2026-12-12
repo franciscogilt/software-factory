@@ -35,6 +35,10 @@ export class SimulatedProvider implements PaymentProvider {
     return { status, providerRef: ref, ...(failureCode ? { failureCode } : {}) };
   }
 
+  isValidToken(ref: string): boolean {
+    return /^sim_[a-z]{2,20}$/.test(ref);
+  }
+
   async listCharges(since: Date): Promise<ProviderCharge[]> {
     const rows = await this.db.select().from(simulatedCharges).where(gte(simulatedCharges.createdAt, since));
     return rows.map((r) => ({ providerRef: r.ref, idempotencyKey: r.idempotencyKey, amountMinor: r.amountMinor, currency: r.currency, status: r.status as 'succeeded' | 'failed' }));

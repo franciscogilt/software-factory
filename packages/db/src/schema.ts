@@ -249,6 +249,8 @@ export const payments = pgTable(
     provider: text('provider').notNull(),
     providerRef: text('providerRef').unique(),
     failureCode: text('failureCode'),
+    // Charged but its effect could no longer be applied (the customer canceled or changed path meanwhile): to refund.
+    refundNeededAt: timestamp('refundNeededAt', { mode: 'date' }),
     periodStart: timestamp('periodStart', { mode: 'date' }),
     periodEnd: timestamp('periodEnd', { mode: 'date' }),
     createdAt: timestamp('createdAt', { mode: 'date' }).notNull().defaultNow(),

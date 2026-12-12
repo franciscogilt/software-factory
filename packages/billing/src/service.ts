@@ -2,13 +2,15 @@
 //
 // Money rules this file keeps:
 // - Every charge goes through attemptCharge with an idempotency key derived from server state (subscription id and
-//   attempt counter), never from the browser: two tabs, a resend or two workers share one charge.
-// - A payment records what it buys (target plan, amount, period). Settling it applies exactly that.
-// - Every state change is conditioned on the state that was read (status, period, attempt): a concurrent change
-//   makes the write a no-op instead of overwriting it.
-// - Every query is scoped to one organization.
+//   attempt counter, or the period it pays), never from the browser: two tabs, a resend or two workers share one charge.
+// - A payment records what it buys (target plan, amount, period). A pending payment is always resolved with its own
+//   key and amount, never re-priced.
+// - The effect of ANY successful payment, however it was confirmed (directly, by webhook, on a later try), is applied
+//   by one function, applyPayment, which checks the payment still matches the subscription's period and status.
+//   When it no longer does (the customer canceled or changed path meanwhile), the payment is flagged for a refund.
+// - Every state change is conditioned on the state that was read; every query is scoped to one organization.
 import { billingEvents, billingPlans, flowMetrics, invoices, payments, recordAudit, subscriptions, usageCounters, type AnyPgDb } from '@factory/db';
-import { and, desc, eq, gte, inArray, isNull, lte, ne, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
 import { billingText, type Locale } from './messages';
 import type { PaymentProvider } from './provider';
 import { addDays, addInterval, invoiceNumber, limitStatus, monthKey, nextRetryAt, prorateUpgrade, TRIAL_NOTICE_DAYS, type LimitStatus } from './rules';
@@ -30,7 +32,7 @@ export type BillingDeps = {
   timeZone?: string;
 };
 
-export type BillingErrorCode = 'plan_not_found' | 'already_subscribed' | 'no_subscription' | 'payment_failed' | 'payment_pending' | 'not_allowed' | 'renewal_due';
+export type BillingErrorCode = 'plan_not_found' | 'already_subscribed' | 'no_subscription' | 'payment_failed' | 'payment_pending' | 'not_allowed' | 'renewal_due' | 'not_applied';
 export class BillingError extends Error {
   constructor(public readonly code: BillingErrorCode, message: string) {
     super(message);
@@ -40,13 +42,14 @@ export class BillingError extends Error {
 const now = (d: BillingDeps) => (d.now ? d.now() : new Date());
 const text = (d: BillingDeps) => billingText(d.locale);
 const ACCESS: Subscription['status'][] = ['trialing', 'active', 'past_due'];
+const sameTime = (a: Date | null | undefined, b: Date | null | undefined) => !!a && !!b && a.getTime() === b.getTime();
 
-// Card numbers must never reach our servers: a token or label with more than 4 digits in a row (spaces or dashes
-// ignored) looks like a card number and is refused before anything is stored or audited.
-const looksLikeCard = (v: string) => /\d{5,}/.test(v.replace(/[\s-]/g, ''));
-export function assertSafePaymentMethod(ref: string | null, label: string | null | undefined): void {
-  if (ref !== null && (!/^[A-Za-z0-9_.:-]{3,200}$/.test(ref) || looksLikeCard(ref))) throw new BillingError('not_allowed', 'invalid payment method token');
-  if (label && (label.length > 60 || looksLikeCard(label) || /[\r\n<>]/.test(label))) throw new BillingError('not_allowed', 'invalid payment method label');
+// Card numbers must never reach our servers. Tokens follow an allowlist declared by each provider; labels may only
+// be a brand and the last 4 digits ("Visa •••• 4242"), after normalizing look-alike characters (full-width digits...).
+const LABEL = /^[\p{L}][\p{L} ]{0,19}(?: ?(?:•|\*|x|X){0,4} ?\d{4})?$/u;
+export function assertSafePaymentMethod(provider: PaymentProvider, ref: string | null, label: string | null | undefined): void {
+  if (ref !== null && !provider.isValidToken(ref)) throw new BillingError('not_allowed', 'invalid payment method token');
+  if (label && !LABEL.test(label.normalize('NFKC'))) throw new BillingError('not_allowed', 'invalid payment method label');
 }
 
 async function activePlan(db: AnyPgDb, code: string): Promise<Plan> {
@@ -63,6 +66,10 @@ async function anyPlan(db: AnyPgDb, code: string): Promise<Plan> {
 
 export async function getSubscription(db: AnyPgDb, organizationId: string): Promise<Subscription | null> {
   const [sub] = await db.select().from(subscriptions).where(eq(subscriptions.organizationId, organizationId));
+  return sub ?? null;
+}
+async function subscriptionById(db: AnyPgDb, id: string): Promise<Subscription | null> {
+  const [sub] = await db.select().from(subscriptions).where(eq(subscriptions.id, id));
   return sub ?? null;
 }
 
@@ -177,8 +184,8 @@ export async function attemptCharge(deps: BillingDeps, req: ChargeRequest): Prom
   return { status: payment.status === 'succeeded' ? 'succeeded' : 'failed', payment, invoiceNumber: await invoiceFor(db, payment.id), failureCode: payment.failureCode };
 }
 
-// Re-asks the provider about a pending payment with exactly its own key and amount.
-async function resolvePending(deps: BillingDeps, payment: Payment, paymentMethodRef: string | null): Promise<ChargeOutcome> {
+// Re-asks the provider about a payment with exactly its own key and amount (returns it as is if already decided).
+async function resolvePayment(deps: BillingDeps, payment: Payment, paymentMethodRef: string | null): Promise<ChargeOutcome> {
   return attemptCharge(deps, {
     organizationId: payment.organizationId,
     subscriptionId: payment.subscriptionId,
@@ -195,6 +202,68 @@ async function resolvePending(deps: BillingDeps, payment: Payment, paymentMethod
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Applying a successful payment (the one place where money turns into access)
+
+export type ApplyResult = 'applied' | 'already' | 'refund';
+
+async function flagRefund(deps: BillingDeps, payment: Payment, at: Date): Promise<ApplyResult> {
+  const rows = await deps.db.update(payments).set({ refundNeededAt: at }).where(and(eq(payments.id, payment.id), isNull(payments.refundNeededAt))).returning({ id: payments.id });
+  if (rows.length > 0) await recordAudit(deps.db, { organizationId: payment.organizationId, action: 'billing.refund_needed', targetType: 'payment', targetId: payment.id, metadata: { reason: payment.reason, amount: payment.amountMinor, currency: payment.currency } });
+  return 'refund';
+}
+
+export async function applyPayment(deps: BillingDeps, payment: Payment, at: Date = now(deps), retries = 1): Promise<ApplyResult> {
+  const { db } = deps;
+  if (payment.status !== 'succeeded') return 'already';
+  const sub = payment.subscriptionId ? await subscriptionById(db, payment.subscriptionId) : null;
+  if (!sub || sub.organizationId !== payment.organizationId) return flagRefund(deps, payment, at);
+  const target = payment.targetPlanCode!;
+  let rows: { id: string }[] = [];
+
+  if (payment.reason === 'first_period') {
+    if (sub.planCode === target && sameTime(sub.currentPeriodStart, payment.periodStart) && sub.status !== 'incomplete') return 'already';
+    if (sub.status !== 'incomplete') return flagRefund(deps, payment, at);
+    rows = await db
+      .update(subscriptions)
+      .set({ status: 'active', planCode: target, pendingPlanCode: null, currentPeriodStart: payment.periodStart!, currentPeriodEnd: payment.periodEnd!, anchorDay: payment.periodStart!.getUTCDate(), updatedAt: at })
+      .where(and(eq(subscriptions.id, sub.id), eq(subscriptions.status, 'incomplete')))
+      .returning({ id: subscriptions.id });
+    if (rows.length > 0) await recordAudit(db, { organizationId: sub.organizationId, action: 'billing.subscribe', targetType: 'subscription', targetId: sub.id, metadata: { plan: target, status: 'active' } });
+  } else if (payment.reason === 'renewal' || payment.reason === 'retry') {
+    if (sameTime(sub.currentPeriodStart, payment.periodStart) && sub.status !== 'canceled') return 'already';
+    // A renewal pays the period that starts where the current one ends, for a subscription still meant to continue.
+    if (!ACCESS.includes(sub.status) || sub.cancelAtPeriodEnd || !sameTime(sub.currentPeriodEnd, payment.periodStart)) return flagRefund(deps, payment, at);
+    rows = await db
+      .update(subscriptions)
+      .set({
+        status: 'active',
+        planCode: target,
+        // A plan change chosen after this charge was made stays pending for the next renewal.
+        pendingPlanCode: sub.pendingPlanCode === target ? null : sub.pendingPlanCode,
+        currentPeriodStart: payment.periodStart!,
+        currentPeriodEnd: payment.periodEnd!,
+        failedAttempts: 0,
+        nextRetryAt: null,
+        updatedAt: at,
+      })
+      .where(and(unchanged(sub), eq(subscriptions.cancelAtPeriodEnd, false)))
+      .returning({ id: subscriptions.id });
+  } else if (payment.reason === 'upgrade') {
+    if (sub.planCode === target && sameTime(sub.currentPeriodEnd, payment.periodEnd)) return 'already';
+    // A prorated upgrade only buys the rest of the period it was priced for.
+    if (!(sub.status === 'active' || sub.status === 'trialing') || !sameTime(sub.currentPeriodEnd, payment.periodEnd)) return flagRefund(deps, payment, at);
+    rows = await db
+      .update(subscriptions)
+      .set({ planCode: target, pendingPlanCode: null, upgradeAttempt: sub.upgradeAttempt + 1, updatedAt: at })
+      .where(unchanged(sub))
+      .returning({ id: subscriptions.id });
+  }
+  if (rows.length > 0) return 'applied';
+  // The subscription changed between the read and the write: decide again on the fresh state (once).
+  return retries > 0 ? applyPayment(deps, payment, at, retries - 1) : flagRefund(deps, payment, at);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Subscribe
 
 export async function subscribe(
@@ -203,14 +272,25 @@ export async function subscribe(
 ): Promise<Subscription> {
   const { db } = deps;
   const at = now(deps);
-  assertSafePaymentMethod(input.paymentMethodRef, input.paymentMethodLabel);
+  assertSafePaymentMethod(deps.provider, input.paymentMethodRef, input.paymentMethodLabel);
   const plan = await activePlan(db, input.planCode);
   const existing = await getSubscription(db, input.organizationId);
   if (existing && ACCESS.includes(existing.status)) throw new BillingError('already_subscribed', 'the organization already has a subscription');
 
+  // A first-period payment from an earlier try (pending, or confirmed by a webhook) is settled and applied first: it
+  // must never be left behind when the customer takes another path.
+  if (existing?.status === 'incomplete') {
+    const [previous] = await db.select().from(payments).where(and(eq(payments.subscriptionId, existing.id), eq(payments.reason, 'first_period'), inArray(payments.status, ['pending', 'succeeded']), isNull(payments.refundNeededAt)));
+    if (previous) {
+      const r = await resolvePayment(deps, previous, existing.paymentMethodRef);
+      if (r.status === 'pending') throw new BillingError('payment_pending', 'a previous payment is still being confirmed by the payment provider');
+      if (r.status === 'succeeded' && (await applyPayment(deps, r.payment, at)) !== 'refund') return (await getSubscription(db, input.organizationId))!;
+      if (r.status === 'failed') await db.update(subscriptions).set({ chargeAttempt: existing.chargeAttempt + 1, updatedAt: at }).where(and(eq(subscriptions.id, existing.id), eq(subscriptions.status, 'incomplete'), eq(subscriptions.chargeAttempt, existing.chargeAttempt)));
+    }
+  }
+
   const anchorDay = at.getUTCDate();
   const card = { provider: deps.provider.name, paymentMethodRef: input.paymentMethodRef, paymentMethodLabel: input.paymentMethodLabel ?? null };
-  const audit = (sub: Subscription) => recordAudit(db, { organizationId: input.organizationId, actorUserId: input.actorUserId, action: 'billing.subscribe', targetType: 'subscription', targetId: sub.id, metadata: { plan: plan.code, status: sub.status } });
 
   // Free plan, or a free trial (once per organization): no charge now.
   if (plan.priceMinor === 0 || (plan.trialDays > 0 && !existing)) {
@@ -223,7 +303,7 @@ export async function subscribe(
       .onConflictDoUpdate({ target: subscriptions.organizationId, set: values, setWhere: inArray(subscriptions.status, ['canceled', 'incomplete']) })
       .returning();
     if (!sub) throw new BillingError('already_subscribed', 'the organization already has a subscription');
-    await audit(sub);
+    await recordAudit(db, { organizationId: input.organizationId, actorUserId: input.actorUserId, action: 'billing.subscribe', targetType: 'subscription', targetId: sub.id, metadata: { plan: plan.code, status: sub.status } });
     return sub;
   }
 
@@ -240,7 +320,6 @@ export async function subscribe(
     })
     .returning();
   if (!sub) throw new BillingError('already_subscribed', 'the organization already has a subscription');
-  const end = addInterval(at, plan.interval, anchorDay);
   const outcome = await attemptCharge(deps, {
     organizationId: input.organizationId,
     subscriptionId: sub.id,
@@ -252,7 +331,7 @@ export async function subscribe(
     idempotencyKey: `subscribe:${sub.id}:${sub.chargeAttempt}`,
     paymentMethodRef: input.paymentMethodRef,
     periodStart: at,
-    periodEnd: end,
+    periodEnd: addInterval(at, plan.interval, anchorDay),
   });
   if (outcome.status === 'pending') throw new BillingError('payment_pending', 'the payment provider did not answer; try again');
   if (outcome.status === 'failed') {
@@ -260,28 +339,12 @@ export async function subscribe(
     await db.update(subscriptions).set({ chargeAttempt: sub.chargeAttempt + 1, updatedAt: at }).where(and(eq(subscriptions.id, sub.id), eq(subscriptions.status, 'incomplete'), eq(subscriptions.chargeAttempt, sub.chargeAttempt)));
     throw new BillingError('payment_failed', outcome.failureCode ?? 'payment failed');
   }
-  // Apply exactly what the payment bought (a concurrent request with another plan cannot change it).
-  const bought = outcome.payment;
-  const [active] = await db
-    .update(subscriptions)
-    .set({ status: 'active', planCode: bought.targetPlanCode!, currentPeriodStart: bought.periodStart!, currentPeriodEnd: bought.periodEnd!, anchorDay: bought.periodStart!.getUTCDate(), updatedAt: at })
-    .where(and(eq(subscriptions.id, sub.id), eq(subscriptions.status, 'incomplete')))
-    .returning();
-  const final = active ?? (await getSubscription(db, input.organizationId))!;
-  if (active) await audit(final);
-  return final;
+  if ((await applyPayment(deps, outcome.payment, at)) === 'refund') throw new BillingError('not_applied', 'the payment could not be applied and was flagged for a refund');
+  return (await getSubscription(db, input.organizationId))!;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Change plan, cancel, resume, payment method
-
-// An upgrade payment applies its own target plan; the next attempt then gets a new key.
-async function applyUpgrade(deps: BillingDeps, sub: Subscription, payment: Payment, at: Date) {
-  await deps.db
-    .update(subscriptions)
-    .set({ planCode: payment.targetPlanCode!, pendingPlanCode: null, upgradeAttempt: sub.upgradeAttempt + 1, updatedAt: at })
-    .where(and(eq(subscriptions.id, sub.id), eq(subscriptions.upgradeAttempt, sub.upgradeAttempt), ne(subscriptions.status, 'canceled')));
-}
 
 export async function changePlan(deps: BillingDeps, input: { organizationId: string; planCode: string; actorUserId?: string }): Promise<{ subscription: Subscription; effective: 'now' | 'next_period'; chargedMinor: number }> {
   const { db } = deps;
@@ -290,14 +353,20 @@ export async function changePlan(deps: BillingDeps, input: { organizationId: str
   if (!sub || !ACCESS.includes(sub.status)) throw new BillingError('no_subscription', 'no active subscription');
   const newPlan = await activePlan(db, input.planCode);
 
-  // A previous upgrade still pending is resolved first, with its own key and amount.
-  const [pendingUpgrade] = await db.select().from(payments).where(and(eq(payments.subscriptionId, sub.id), eq(payments.reason, 'upgrade'), eq(payments.status, 'pending')));
-  if (pendingUpgrade) {
-    const r = await resolvePending(deps, pendingUpgrade, sub.paymentMethodRef);
+  // A previous upgrade not yet applied (pending, or confirmed by a webhook) is resolved first, with its own amount.
+  const [previous] = await db.select().from(payments).where(and(eq(payments.subscriptionId, sub.id), eq(payments.reason, 'upgrade'), inArray(payments.status, ['pending', 'succeeded']), isNull(payments.refundNeededAt), sql`${payments.idempotencyKey} = ${`upgrade:${sub.id}:${sub.upgradeAttempt}`}`));
+  if (previous) {
+    const r = await resolvePayment(deps, previous, sub.paymentMethodRef);
     if (r.status === 'pending') throw new BillingError('payment_pending', 'a previous plan change is still being confirmed by the payment provider');
-    if (r.status === 'succeeded') await applyUpgrade(deps, sub, r.payment, at);
-    else await db.update(subscriptions).set({ upgradeAttempt: sub.upgradeAttempt + 1, updatedAt: at }).where(and(eq(subscriptions.id, sub.id), eq(subscriptions.upgradeAttempt, sub.upgradeAttempt)));
+    if (r.status === 'succeeded') {
+      const applied = await applyPayment(deps, r.payment, at);
+      // Applied or not, that attempt is finished: the next one gets a new key.
+      if (applied !== 'applied') await db.update(subscriptions).set({ upgradeAttempt: sub.upgradeAttempt + 1, updatedAt: at }).where(and(eq(subscriptions.id, sub.id), eq(subscriptions.upgradeAttempt, sub.upgradeAttempt)));
+    } else {
+      await db.update(subscriptions).set({ upgradeAttempt: sub.upgradeAttempt + 1, updatedAt: at }).where(and(eq(subscriptions.id, sub.id), eq(subscriptions.upgradeAttempt, sub.upgradeAttempt)));
+    }
     sub = (await getSubscription(db, input.organizationId))!;
+    if (!ACCESS.includes(sub.status)) throw new BillingError('no_subscription', 'no active subscription');
   }
   const current = sub;
   const audit = (effective: string, charged: number) => recordAudit(db, { organizationId: input.organizationId, actorUserId: input.actorUserId, action: 'billing.change_plan', targetType: 'subscription', targetId: current.id, metadata: { from: current.planCode, to: newPlan.code, effective, charged } });
@@ -346,9 +415,10 @@ export async function changePlan(deps: BillingDeps, input: { organizationId: str
       await db.update(subscriptions).set({ upgradeAttempt: current.upgradeAttempt + 1, updatedAt: at }).where(and(eq(subscriptions.id, current.id), eq(subscriptions.upgradeAttempt, current.upgradeAttempt)));
       throw new BillingError('payment_failed', outcome.failureCode ?? 'payment failed');
     }
-    await applyUpgrade(deps, current, outcome.payment, at);
+    if ((await applyPayment(deps, outcome.payment, at)) === 'refund') throw new BillingError('not_applied', 'the subscription changed meanwhile; the charge was flagged for a refund');
   } else {
-    await db.update(subscriptions).set({ planCode: newPlan.code, pendingPlanCode: null, updatedAt: at }).where(unchanged(current));
+    const rows = await db.update(subscriptions).set({ planCode: newPlan.code, pendingPlanCode: null, updatedAt: at }).where(unchanged(current)).returning({ id: subscriptions.id });
+    if (rows.length === 0) throw new BillingError('not_allowed', 'the subscription changed; try again');
   }
   await audit('now', amount);
   await deps.notify({ organizationId: input.organizationId, kind: 'plan_changed', data: { plan: newPlan.name, effective: 'now', charged: amount, currency: newPlan.currency, at: at.toISOString() } });
@@ -378,7 +448,7 @@ export async function resume(deps: BillingDeps, input: { organizationId: string;
 
 export async function updatePaymentMethod(deps: BillingDeps, input: { organizationId: string; paymentMethodRef: string; paymentMethodLabel: string; actorUserId?: string }): Promise<Subscription> {
   const { db } = deps;
-  assertSafePaymentMethod(input.paymentMethodRef, input.paymentMethodLabel);
+  assertSafePaymentMethod(deps.provider, input.paymentMethodRef, input.paymentMethodLabel);
   const sub = await getSubscription(db, input.organizationId);
   if (!sub) throw new BillingError('no_subscription', 'no subscription');
   const [updated] = await db.update(subscriptions).set({ paymentMethodRef: input.paymentMethodRef, paymentMethodLabel: input.paymentMethodLabel, updatedAt: now(deps) }).where(eq(subscriptions.id, sub.id)).returning();
@@ -389,17 +459,16 @@ export async function updatePaymentMethod(deps: BillingDeps, input: { organizati
 // ---------------------------------------------------------------------------------------------------------------
 // Renewals, retries and trial notices (run by a background job)
 
-async function advance(deps: BillingDeps, sub: Subscription, plan: Plan, at: Date): Promise<boolean> {
-  const start = sub.currentPeriodEnd;
+async function advanceFree(deps: BillingDeps, sub: Subscription, plan: Plan, at: Date): Promise<boolean> {
   const rows = await deps.db
     .update(subscriptions)
-    .set({ status: 'active', planCode: plan.code, pendingPlanCode: null, currentPeriodStart: start, currentPeriodEnd: addInterval(start, plan.interval, sub.anchorDay), failedAttempts: 0, nextRetryAt: null, updatedAt: at })
-    .where(unchanged(sub))
+    .set({ status: 'active', planCode: plan.code, pendingPlanCode: null, currentPeriodStart: sub.currentPeriodEnd, currentPeriodEnd: addInterval(sub.currentPeriodEnd, plan.interval, sub.anchorDay), failedAttempts: 0, nextRetryAt: null, updatedAt: at })
+    .where(and(unchanged(sub), eq(subscriptions.cancelAtPeriodEnd, false)))
     .returning({ id: subscriptions.id });
   return rows.length > 0;
 }
 
-async function endSubscription(deps: BillingDeps, sub: Subscription, reason: 'customer' | 'payment_failed', at: Date): Promise<boolean> {
+async function endSubscription(deps: BillingDeps, sub: Subscription, reason: 'customer' | 'payment_failed' | 'trial_ended', at: Date): Promise<boolean> {
   const rows = await deps.db.update(subscriptions).set({ status: 'canceled', canceledAt: at, nextRetryAt: null, updatedAt: at }).where(unchanged(sub)).returning({ id: subscriptions.id });
   if (rows.length === 0) return false;
   await recordAudit(deps.db, { organizationId: sub.organizationId, action: 'billing.canceled', targetType: 'subscription', targetId: sub.id, metadata: { reason } });
@@ -413,49 +482,61 @@ async function renewOne(deps: BillingDeps, read: Subscription, summary: DueSumma
   const { db } = deps;
   // Read again right before charging: a cancellation since the batch started must win.
   const sub = await getSubscription(db, read.organizationId);
-  if (!sub || sub.id !== read.id || sub.status !== read.status || sub.currentPeriodEnd.getTime() !== read.currentPeriodEnd.getTime()) return;
+  if (!sub || sub.id !== read.id || sub.status !== read.status || !sameTime(sub.currentPeriodEnd, read.currentPeriodEnd)) return;
   if (sub.cancelAtPeriodEnd) {
     if (await endSubscription(deps, sub, 'customer', at)) summary.canceled += 1;
     return;
   }
-  const plan = await anyPlan(db, sub.pendingPlanCode ?? sub.planCode);
-  if (plan.priceMinor === 0) {
-    // Free plan: nothing to charge, the period simply moves on.
-    if (await advance(deps, sub, plan, at)) summary.renewed += 1;
-    return;
-  }
   const isRetry = sub.status === 'past_due';
-  const outcome = await attemptCharge(deps, {
-    organizationId: sub.organizationId,
-    subscriptionId: sub.id,
-    targetPlanCode: plan.code,
-    amountMinor: plan.priceMinor,
-    currency: plan.currency,
-    reason: isRetry ? 'retry' : 'renewal',
-    description: text(deps).renewal(plan.name),
-    // One key per period and attempt: the same renewal is never charged twice, a new retry is a new attempt.
-    idempotencyKey: isRetry ? `retry:${sub.id}:${sub.currentPeriodEnd.toISOString()}:${sub.failedAttempts}` : `renew:${sub.id}:${sub.currentPeriodEnd.toISOString()}`,
-    paymentMethodRef: sub.paymentMethodRef,
-    periodStart: sub.currentPeriodEnd,
-    periodEnd: addInterval(sub.currentPeriodEnd, plan.interval, sub.anchorDay),
-  });
+  const key = isRetry ? `retry:${sub.id}:${sub.currentPeriodEnd.toISOString()}:${sub.failedAttempts}` : `renew:${sub.id}:${sub.currentPeriodEnd.toISOString()}`;
+  // A charge for this period and attempt already exists (pending after an outage, or settled by a webhook): resolve
+  // that exact payment with its own amount and plan, even if prices or the chosen plan changed since.
+  const [existing] = await db.select().from(payments).where(eq(payments.idempotencyKey, key));
+  let outcome: ChargeOutcome;
+  if (existing) {
+    outcome = await resolvePayment(deps, existing, sub.paymentMethodRef);
+  } else {
+    const plan = await anyPlan(db, sub.pendingPlanCode ?? sub.planCode);
+    if (plan.priceMinor === 0) {
+      // Free plan: nothing to charge, the period simply moves on.
+      if (await advanceFree(deps, sub, plan, at)) summary.renewed += 1;
+      return;
+    }
+    outcome = await attemptCharge(deps, {
+      organizationId: sub.organizationId,
+      subscriptionId: sub.id,
+      targetPlanCode: plan.code,
+      amountMinor: plan.priceMinor,
+      currency: plan.currency,
+      reason: isRetry ? 'retry' : 'renewal',
+      description: text(deps).renewal(plan.name),
+      idempotencyKey: key,
+      paymentMethodRef: sub.paymentMethodRef,
+      periodStart: sub.currentPeriodEnd,
+      periodEnd: addInterval(sub.currentPeriodEnd, plan.interval, sub.anchorDay),
+    });
+  }
   if (outcome.status === 'pending') {
     summary.pending += 1;
     return;
   }
   if (outcome.status === 'succeeded') {
-    const bought = await anyPlan(db, outcome.payment.targetPlanCode ?? plan.code);
-    if (await advance(deps, sub, bought, at)) {
+    const r = await applyPayment(deps, outcome.payment, at);
+    if (r === 'applied') {
       summary.renewed += 1;
+      const bought = await anyPlan(db, outcome.payment.targetPlanCode!);
       await deps.notify({ organizationId: sub.organizationId, kind: 'payment_succeeded', data: { invoice: outcome.invoiceNumber, amount: outcome.payment.amountMinor, currency: outcome.payment.currency, plan: bought.name } });
-      return;
-    }
-    // Charged, but the subscription changed meanwhile (canceled by the customer): never reactivate it; flag a refund.
-    const latest = await getSubscription(db, sub.organizationId);
-    if (latest?.status === 'canceled') {
+    } else if (r === 'refund') {
+      // Charged, but the subscription changed meanwhile (canceled by the customer): never reactivate it.
       summary.refundNeeded.push({ organizationId: sub.organizationId, paymentId: outcome.payment.id });
-      await recordAudit(db, { organizationId: sub.organizationId, action: 'billing.charged_after_cancel', targetType: 'payment', targetId: outcome.payment.id, metadata: { amount: outcome.payment.amountMinor, currency: outcome.payment.currency } });
+      const latest = await getSubscription(db, sub.organizationId);
+      if (latest && latest.status !== 'canceled' && latest.cancelAtPeriodEnd && sameTime(latest.currentPeriodEnd, sub.currentPeriodEnd) && (await endSubscription(deps, latest, 'customer', at))) summary.canceled += 1;
     }
+    return;
+  }
+  // A trial that ends with no payment method simply ends: no retries, no extra free week.
+  if (sub.status === 'trialing' && outcome.failureCode === 'no_payment_method') {
+    if (await endSubscription(deps, sub, 'trial_ended', at)) summary.canceled += 1;
     return;
   }
   const attempts = sub.failedAttempts + 1;
@@ -467,7 +548,7 @@ async function renewOne(deps: BillingDeps, read: Subscription, summary: DueSumma
   const rows = await db.update(subscriptions).set({ status: 'past_due', failedAttempts: attempts, nextRetryAt: next, updatedAt: at }).where(and(unchanged(sub), eq(subscriptions.failedAttempts, sub.failedAttempts))).returning({ id: subscriptions.id });
   if (rows.length > 0) {
     summary.failed += 1;
-    await deps.notify({ organizationId: sub.organizationId, kind: 'payment_failed', data: { reason: outcome.failureCode, nextRetry: next.toISOString(), amount: plan.priceMinor, currency: plan.currency } });
+    await deps.notify({ organizationId: sub.organizationId, kind: 'payment_failed', data: { reason: outcome.failureCode, nextRetry: next.toISOString(), amount: outcome.payment.amountMinor, currency: outcome.payment.currency } });
   }
 }
 
@@ -511,23 +592,36 @@ export type WebhookResult = { ok: boolean; duplicate?: boolean; reason?: 'invali
 export async function handleWebhook(deps: BillingDeps, rawBody: string, signature: string): Promise<WebhookResult> {
   const event = deps.provider.verifyWebhook(rawBody, signature);
   if (!event) return { ok: false, reason: 'invalid_signature' };
-  // Recording the event and applying it are one transaction: if applying fails, the event is not marked as seen,
-  // so the provider's redelivery is processed instead of being dropped as a duplicate.
-  return deps.db.transaction(async (tx) => {
-    const fresh = await tx.insert(billingEvents).values({ provider: deps.provider.name, eventId: event.id, type: event.type }).onConflictDoNothing().returning();
-    if (fresh.length === 0) return { ok: true, duplicate: true };
-    const [payment] = await tx.select().from(payments).where(and(eq(payments.idempotencyKey, event.idempotencyKey), eq(payments.provider, deps.provider.name)));
-    if (!payment) return { ok: true, reason: 'unknown_payment' as const }; // reconciliation reports it
-    const status = event.type === 'charge.succeeded' ? 'succeeded' : event.type === 'charge.failed' ? 'failed' : 'refunded';
-    await settle(tx as unknown as AnyPgDb, payment, { status, providerRef: event.providerRef }, now(deps));
-    return { ok: true };
-  });
+  let settled: Payment | null = null;
+  let result: WebhookResult;
+  try {
+    // Recording the event and settling the payment are one transaction: if it fails, the event is not marked as
+    // seen, so the provider's redelivery is processed instead of being dropped as a duplicate.
+    result = await deps.db.transaction(async (tx) => {
+      const fresh = await tx.insert(billingEvents).values({ provider: deps.provider.name, eventId: event.id, type: event.type }).onConflictDoNothing().returning();
+      if (fresh.length === 0) return { ok: true, duplicate: true };
+      const [payment] = await tx.select().from(payments).where(and(eq(payments.idempotencyKey, event.idempotencyKey), eq(payments.provider, deps.provider.name)));
+      if (!payment) return { ok: true, reason: 'unknown_payment' as const }; // reconciliation reports it
+      const status = event.type === 'charge.succeeded' ? 'succeeded' : event.type === 'charge.failed' ? 'failed' : 'refunded';
+      settled = await settle(tx as unknown as AnyPgDb, payment, { status, providerRef: event.providerRef }, now(deps));
+      return { ok: true };
+    });
+  } catch (error) {
+    // Leave a trace, so a webhook that always fails is noticed.
+    await recordAudit(deps.db, { action: 'billing.webhook_error', metadata: { provider: deps.provider.name, eventId: event.id.slice(0, 100), type: event.type, error: (error instanceof Error ? error.message : String(error)).slice(0, 300) } });
+    throw error;
+  }
+  // The money became access here too: the same single function decides what the payment buys, or flags a refund.
+  const paid = settled as Payment | null;
+  if (paid?.status === 'succeeded') await applyPayment(deps, paid);
+  return result;
 }
 
-export type Mismatch = { kind: 'missing_in_db' | 'missing_at_provider' | 'amount' | 'status' | 'pending_too_long'; idempotencyKey: string; detail: string };
+export type Mismatch = { kind: 'missing_in_db' | 'missing_at_provider' | 'amount' | 'status' | 'pending_too_long' | 'refund_needed'; idempotencyKey: string; detail: string };
 export const PENDING_ALERT_HOURS = 6;
 
-// Daily: what the provider charged must match our payments, one by one. Any difference is reported for an alert.
+// Daily: what the provider charged must match our payments, one by one; payments stuck pending and charges flagged
+// for a refund are reported until someone resolves them.
 export async function reconcile(deps: BillingDeps, since: Date): Promise<Mismatch[]> {
   const at = now(deps);
   const theirs = await deps.provider.listCharges(addDays(since, -1));
@@ -540,9 +634,8 @@ export async function reconcile(deps: BillingDeps, since: Date): Promise<Mismatc
   const theirKeys = new Set(theirs.map((c) => c.idempotencyKey));
   const out: Mismatch[] = [];
   for (const c of theirs) {
-    let p = byKey.get(c.idempotencyKey);
     // An older payment of ours (outside the window) may own it: look it up before calling it missing.
-    if (!p) p = (await deps.db.select().from(payments).where(eq(payments.idempotencyKey, c.idempotencyKey)))[0];
+    const p = byKey.get(c.idempotencyKey) ?? (await deps.db.select().from(payments).where(eq(payments.idempotencyKey, c.idempotencyKey)))[0];
     if (!p) out.push({ kind: 'missing_in_db', idempotencyKey: c.idempotencyKey, detail: `${c.providerRef} ${c.status} ${c.amountMinor} ${c.currency}` });
     else if (p.amountMinor !== c.amountMinor || p.currency !== c.currency) out.push({ kind: 'amount', idempotencyKey: c.idempotencyKey, detail: `nuestro ${p.amountMinor} ${p.currency}, proveedor ${c.amountMinor} ${c.currency}` });
     else if (p.status !== c.status && !(p.status === 'refunded' && c.status === 'succeeded')) out.push({ kind: 'status', idempotencyKey: c.idempotencyKey, detail: `nuestro ${p.status}, proveedor ${c.status}` });
@@ -554,6 +647,8 @@ export async function reconcile(deps: BillingDeps, since: Date): Promise<Mismatc
       out.push({ kind: 'pending_too_long', idempotencyKey: p.idempotencyKey, detail: `${p.amountMinor} ${p.currency} pendiente desde ${p.createdAt.toISOString()}` });
     }
   }
+  const toRefund = await deps.db.select().from(payments).where(and(eq(payments.provider, deps.provider.name), eq(payments.status, 'succeeded'), isNotNull(payments.refundNeededAt)));
+  for (const p of toRefund) out.push({ kind: 'refund_needed', idempotencyKey: p.idempotencyKey, detail: `${p.amountMinor} ${p.currency}: cobrado sin poder aplicarse (${p.reason}); reembolsar` });
   return out;
 }
 
@@ -571,21 +666,30 @@ export async function planFor(db: AnyPgDb, organizationId: string): Promise<Plan
 
 type LimitInput = { organizationId: string; metric: string; increment?: number; now?: Date; timeZone?: string };
 
+const MAX_STEP = 1_000_000;
+const assertGrowth = (by: number, allowZero = false) => {
+  if (!Number.isInteger(by) || by < (allowZero ? 0 : 1) || by > MAX_STEP) throw new BillingError('not_allowed', 'usage can only grow by a positive whole number');
+};
+// Metric names are plain identifiers, never object internals such as "__proto__".
+const assertMetric = (metric: string) => {
+  if (!/^[a-z][a-z0-9_]{0,63}$/.test(metric) || metric === '__proto__' || metric === 'constructor') throw new BillingError('not_allowed', 'invalid metric name');
+};
+const limitOf = (plan: Plan, metric: string): number | undefined => (Object.prototype.hasOwnProperty.call(plan.limits, metric) ? plan.limits[metric] : undefined);
+
 export async function checkLimit(db: AnyPgDb, input: LimitInput): Promise<LimitStatus> {
+  assertMetric(input.metric);
+  assertGrowth(input.increment ?? 1, true);
   const plan = await planFor(db, input.organizationId);
   if (!plan) return { allowed: false, limit: 0, used: 0, near: false }; // no subscription and no free plan
   const [row] = await db.select({ value: usageCounters.value }).from(usageCounters).where(and(eq(usageCounters.organizationId, input.organizationId), eq(usageCounters.metric, input.metric), eq(usageCounters.period, periodFor(input.metric, input.now ?? new Date(), input.timeZone))));
-  return limitStatus(plan.limits[input.metric], row?.value ?? 0, input.increment ?? 1);
+  return limitStatus(limitOf(plan, input.metric), row?.value ?? 0, input.increment ?? 1);
 }
-
-const assertGrowth = (by: number) => {
-  if (!Number.isInteger(by) || by <= 0) throw new BillingError('not_allowed', 'usage can only grow by a positive whole number');
-};
 
 // Records usage without checking a limit (counting only).
 export async function recordUsage(db: AnyPgDb, input: { organizationId: string; metric: string; by?: number; now?: Date; timeZone?: string }): Promise<void> {
   const by = input.by ?? 1;
   assertGrowth(by);
+  assertMetric(input.metric);
   await db
     .insert(usageCounters)
     .values({ organizationId: input.organizationId, metric: input.metric, period: periodFor(input.metric, input.now ?? new Date(), input.timeZone), value: by })
@@ -596,9 +700,10 @@ export async function recordUsage(db: AnyPgDb, input: { organizationId: string; 
 export async function consumeUsage(db: AnyPgDb, input: LimitInput): Promise<LimitStatus> {
   const by = input.increment ?? 1;
   assertGrowth(by);
+  assertMetric(input.metric);
   const plan = await planFor(db, input.organizationId);
   if (!plan) return { allowed: false, limit: 0, used: 0, near: false };
-  const limit = plan.limits[input.metric];
+  const limit = limitOf(plan, input.metric);
   const period = periodFor(input.metric, input.now ?? new Date(), input.timeZone);
   if (limit === undefined) {
     await recordUsage(db, { ...input, by });

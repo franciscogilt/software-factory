@@ -9,12 +9,13 @@ Todo SaaS de la fábrica cobra suscripciones. Azul (local) y Stripe (internacion
 
 ## Decisión
 
-1. **Proveedor detrás de una interfaz propia** (`PaymentProvider`: cobrar, listar cobros, verificar webhooks). Hoy existe un proveedor **simulado** determinista; Azul y Stripe se enchufan en `createProvider` sin tocar la lógica. En producción el simulado se niega salvo `BILLING_ALLOW_SIMULATED=yes` (solo staging o demos).
+1. **Proveedor detrás de una interfaz propia** (`PaymentProvider`: cobrar, listar cobros, verificar webhooks). Hoy existe un proveedor **simulado** determinista; Azul y Stripe se enchufan en `createProvider` sin tocar la lógica. El simulado solo arranca con `NODE_ENV` de desarrollo o pruebas; en cualquier otro caso (también sin `NODE_ENV`) exige `BILLING_ALLOW_SIMULATED=yes` (solo staging o demos). Cada proveedor declara la forma de sus tokens (`isValidToken`).
 2. **La clave de idempotencia sale del estado del servidor, nunca del navegador**: id de la suscripción + contador de intento (`subscribe:<id>:<n>`, `upgrade:<id>:<n>`) o periodo (`renew:<id>:<fin>`, `retry:<id>:<fin>:<n>`). Al suscribirse, la suscripción existe primero como `incomplete` (sin acceso) para que dos pestañas o un reenvío compartan el cobro. Un rechazo aumenta el contador: otra tarjeta es otro intento.
 3. **Cada pago guarda lo que compra** (plan objetivo, importe, periodo). Una clave reutilizada para otro importe, plan u organización se rechaza. Un pago pendiente se resuelve siempre con su propio importe antes de empezar otro.
 4. **Transiciones condicionadas al estado leído** (estado, fin de periodo a precisión de milisegundos, contador de intento): una escritura concurrente convierte la segunda en un no-op. Una cancelación durante la renovación nunca se deshace; si ya se cobró, se marca para reembolso y se alerta.
 5. **Una suscripción por organización**, montos en unidades menores, reintentos a 1-3-7 días con acceso durante los reintentos, subida inmediata prorrateada por tiempo, bajada al renovar, sin reembolsos automáticos.
-6. Los planes de precio 0 nunca llegan al proveedor. Un plan retirado sigue renovándose para quien ya lo tiene.
+6. **Un solo lugar convierte dinero en acceso**: `applyPayment` aplica el efecto de cualquier pago cobrado (primer periodo, renovación, reintento, subida), venga de la respuesta directa, de un webhook o de un intento posterior, comprobando que el pago siga correspondiendo al periodo y estado actuales. Si no corresponde, el pago queda con `refundNeededAt` y la conciliación diaria lo reporta hasta que alguien lo reembolse.
+7. Los planes de precio 0 nunca llegan al proveedor. Un plan retirado sigue renovándose para quien ya lo tiene.
 
 ## Alternativas consideradas
 

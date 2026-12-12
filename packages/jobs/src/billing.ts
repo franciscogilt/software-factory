@@ -1,9 +1,10 @@
 // Billing in the background: renewals and retries every hour, a daily reconciliation with the provider, and the
 // customer notices as emails. Enabled only when the product declares a payment provider (BILLING_PROVIDER).
 import { createHash } from 'node:crypto';
-import { formatMoney, reconcile, runDue, SimulatedProvider, type BillingDeps, type Notice, type PaymentProvider } from '@factory/billing';
+import { reconcile, runDue, SimulatedProvider, type BillingDeps, type Notice, type PaymentProvider } from '@factory/billing';
 import { memberships, recordAudit, users, type AnyPgDb } from '@factory/db';
 import { and, eq, inArray } from 'drizzle-orm';
+import { noticeText, type NoticeLocale } from './billing-messages';
 import { EMAIL_JOB } from './email';
 import { enqueue } from './queue';
 
@@ -14,8 +15,11 @@ export function createProvider(db: AnyPgDb, env: NodeJS.ProcessEnv): PaymentProv
     if (!env.BILLING_WEBHOOK_SECRET) throw new Error('BILLING_WEBHOOK_SECRET is required');
     // The simulated provider accepts test tokens, so in production it would give the service away for free.
     // Staging and demos opt in explicitly; production never sets this.
-    if (env.NODE_ENV === 'production' && env.BILLING_ALLOW_SIMULATED !== 'yes') {
-      throw new Error('BILLING_PROVIDER=simulated is refused in production (set BILLING_ALLOW_SIMULATED=yes only for staging or demos)');
+    // Allowed by default only in development and tests; anywhere else (production, an image without NODE_ENV)
+    // it needs an explicit opt-in, so a missing variable can never turn it on.
+    const devOrTest = ['development', 'test'].includes((env.NODE_ENV ?? '').toLowerCase());
+    if (!devOrTest && env.BILLING_ALLOW_SIMULATED !== 'yes') {
+      throw new Error('BILLING_PROVIDER=simulated is refused outside development and tests (set BILLING_ALLOW_SIMULATED=yes only for staging or demos)');
     }
     return new SimulatedProvider(db, env.BILLING_WEBHOOK_SECRET);
   }
@@ -23,25 +27,11 @@ export function createProvider(db: AnyPgDb, env: NodeJS.ProcessEnv): PaymentProv
   throw new Error(`Unknown BILLING_PROVIDER "${name}"`);
 }
 
-const fmtDate = (iso: string | number | null | undefined, locale = 'es-DO') => (typeof iso === 'string' ? new Date(iso).toLocaleDateString(locale, { timeZone: 'UTC', day: 'numeric', month: 'long', year: 'numeric' }) : '');
-const fmtDateEn = (iso: string | number | null | undefined) => fmtDate(iso, 'en-US');
-const money = (amount: unknown, currency: unknown) => (typeof amount === 'number' && typeof currency === 'string' ? formatMoney(amount, currency) : '');
-
-// Short, plain notices in Spanish and English. They never carry card data (we never have it).
-export function noticeEmail(n: Notice): { subject: string; text: string } {
-  const d = n.data;
-  switch (n.kind) {
-    case 'payment_succeeded':
-      return { subject: `Pago recibido · Factura ${d.invoice ?? ''} / Payment received`, text: `Recibimos tu pago de ${money(d.amount, d.currency)} por el plan ${d.plan ?? ''}. Tu factura es la ${d.invoice ?? ''} y está en el portal de facturación.\n\n---\n\nWe received your payment of ${money(d.amount, d.currency)}. Your invoice ${d.invoice ?? ''} is in the billing portal.` };
-    case 'payment_failed':
-      return { subject: 'No pudimos cobrar tu suscripción / We could not charge your subscription', text: `No pudimos cobrar ${money(d.amount, d.currency)}. Lo intentaremos otra vez el ${fmtDate(d.nextRetry)}. Para evitar la interrupción del servicio, actualiza tu método de pago en el portal de facturación.\n\n---\n\nWe could not charge ${money(d.amount, d.currency)}. We will try again on ${fmtDateEn(d.nextRetry)}. Update your payment method in the billing portal to avoid an interruption.` };
-    case 'trial_ending':
-      return { subject: 'Tu prueba gratis termina pronto / Your free trial ends soon', text: `Tu prueba gratis termina el ${fmtDate(d.trialEndsAt)}.${d.hasPaymentMethod ? ' Ese día haremos el primer cobro.' : ' Añade un método de pago en el portal de facturación para seguir usando el servicio.'}\n\n---\n\nYour free trial ends on ${fmtDateEn(d.trialEndsAt)}.${d.hasPaymentMethod ? ' We will make the first charge that day.' : ' Add a payment method in the billing portal to keep using the service.'}` };
-    case 'subscription_canceled':
-      return { subject: 'Tu suscripción fue cancelada / Your subscription was canceled', text: `${d.reason === 'payment_failed' ? 'No pudimos cobrar tu suscripción tras varios intentos, así que quedó cancelada.' : 'Tu suscripción quedó cancelada, como pediste.'} Puedes volver cuando quieras desde el portal de facturación.\n\n---\n\n${d.reason === 'payment_failed' ? 'We could not charge your subscription after several attempts, so it was canceled.' : 'Your subscription was canceled, as you asked.'} You can come back any time from the billing portal.` };
-    case 'plan_changed':
-      return { subject: `Cambio de plan: ${d.plan ?? ''} / Plan change`, text: `${d.effective === 'now' ? `Ya estás en el plan ${d.plan ?? ''}.${typeof d.charged === 'number' && d.charged > 0 ? ` Cobramos ${money(d.charged, d.currency)} por los días que quedan del periodo.` : ''}` : `Pasarás al plan ${d.plan ?? ''} el ${fmtDate(d.periodEnd)}, al renovar.`}\n\n---\n\n${d.effective === 'now' ? `You are now on the ${d.plan ?? ''} plan.` : `You will move to the ${d.plan ?? ''} plan at your next renewal.`}` };
-  }
+// The organization's language is not stored yet, so each notice goes in Spanish, then English (texts live in
+// billing-messages.ts). Once organizations have a language, pass it here and send only that one.
+export function noticeEmail(n: Notice, locales: NoticeLocale[] = ['es', 'en']): { subject: string; text: string } {
+  const parts = locales.map((l) => noticeText(n, l));
+  return { subject: parts.map((p) => p.subject).join(' / '), text: parts.map((p) => p.body).join('\n\n---\n\n') };
 }
 
 // Billing notices go to the organization's owners and admins, once per notice (idempotency key).

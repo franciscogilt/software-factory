@@ -44,6 +44,8 @@ No incluye: Azul ni Stripe reales (necesitan contrato y credenciales del dueño;
 - Dado un límite del plan, cuando el uso llega al 80% se marca «cerca del límite» y al 100% se niega, también con peticiones simultáneas; sin suscripción activa, rige el plan gratuito si existe y si no se niega.
 - Dada cualquier consulta (pagos, facturas, suscripción), entonces está siempre filtrada por organización: un cliente nunca ve la facturación de otro.
 - Ningún número de tarjeta se guarda, registra ni envía.
+- Dado un pago cobrado que se confirma tarde (webhook o reintento), entonces produce exactamente el efecto que compró si la suscripción sigue en ese periodo; si no (cancelada, otro plan, periodo ya renovado), no da acceso y queda marcado para reembolso, reportado cada día hasta resolverse.
+- Dada una prueba gratis sin método de pago, cuando termina, entonces la suscripción se cancela ese día (sin reintentos).
 
 ## Flujo crítico nuevo
 
@@ -55,7 +57,8 @@ No incluye: Azul ni Stripe reales (necesitan contrato y credenciales del dueño;
 2. Montos en unidades menores (centavos) y moneda por plan.
 3. Reintentos a 1, 3 y 7 días; acceso durante los reintentos; cancelación tras el último.
 4. Subir de plan: inmediato y prorrateado por días. Bajar: al renovar. Sin reembolsos automáticos.
-5. Números de factura `F-000001` correlativos por instalación (no es comprobante fiscal).
+5. Los reembolsos que hagan falta se hacen a mano en el proveedor; el sistema los detecta y avisa, no los ejecuta.
+6. Números de factura `F-000001` correlativos por instalación (no es comprobante fiscal).
 
 ## Preguntas abiertas para el dueño (no bloquean la parte 1)
 

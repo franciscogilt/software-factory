@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { signPayload, type ChargeInput, type PaymentProvider } from './provider';
 import { addDays, addInterval, limitStatus, monthKey, nextRetryAt, prorateUpgrade } from './rules';
 import {
+  applyPayment,
   attemptCharge,
   BillingError,
   cancel,
@@ -81,6 +82,7 @@ function flaky(inner: PaymentProvider, opts: { failNext: number; chargeAnyway?: 
     },
     listCharges: (s) => inner.listCharges(s),
     verifyWebhook: (b, s) => inner.verifyWebhook(b, s),
+    isValidToken: (r) => inner.isValidToken(r),
   };
 }
 
@@ -196,7 +198,7 @@ describe('idempotency and provider failures', () => {
   });
   it('a decided payment is never sent to the provider again', async () => {
     let calls = 0;
-    const counting: PaymentProvider = { name: provider.name, charge: async (i) => (calls++, provider.charge(i)), listCharges: (s) => provider.listCharges(s), verifyWebhook: (b, s) => provider.verifyWebhook(b, s) };
+    const counting: PaymentProvider = { name: provider.name, charge: async (i) => (calls++, provider.charge(i)), listCharges: (s) => provider.listCharges(s), verifyWebhook: (b, s) => provider.verifyWebhook(b, s), isValidToken: (r) => provider.isValidToken(r) };
     const d = { ...deps, provider: counting };
     const req = { organizationId: orgA, subscriptionId: null, targetPlanCode: 'basic', amountMinor: 5000, currency: 'DOP', reason: 'renewal' as const, description: 'x', idempotencyKey: 'k2', paymentMethodRef: SIM_TOKENS.decline };
     await attemptCharge(d, req);
@@ -283,8 +285,9 @@ describe('renewals and failed payments', () => {
     expect(await charges()).toHaveLength(2);
   });
   it('no payment method at renewal counts as a failed payment', async () => {
-    await join(orgA, 'trial', null);
-    clock = addDays(T0, 14);
+    await join(orgA, 'basic');
+    await db.update(schema.subscriptions).set({ paymentMethodRef: null }).where(eq(schema.subscriptions.organizationId, orgA));
+    clock = new Date('2026-02-28T12:00:00Z');
     await runDue(deps);
     expect(await sub(orgA)).toMatchObject({ status: 'past_due' });
     expect(notices.at(-1)).toMatchObject({ kind: 'payment_failed', data: { reason: 'no_payment_method' } });
@@ -324,12 +327,13 @@ describe('renewals and failed payments', () => {
       },
       listCharges: (s) => provider.listCharges(s),
       verifyWebhook: (b, s) => provider.verifyWebhook(b, s),
+      isValidToken: (r) => provider.isValidToken(r),
     };
     const r = await runDue({ ...deps, provider: racing });
     expect((await sub(orgA)).status).toBe('canceled');
     expect(r.refundNeeded).toHaveLength(1);
     expect(notices.some((n) => n.kind === 'payment_succeeded')).toBe(false);
-    expect(await db.select().from(schema.auditLog).where(eq(schema.auditLog.action, 'billing.charged_after_cancel'))).toHaveLength(1);
+    expect(await db.select().from(schema.auditLog).where(eq(schema.auditLog.action, 'billing.refund_needed'))).toHaveLength(1);
   });
 });
 
@@ -510,6 +514,13 @@ describe('limits and isolation', () => {
     [SIM_TOKENS.ok, '4111-1111-1111-1111'],
     [SIM_TOKENS.ok, 'Visa •••• 4242\nBcc: x'],
     ['tok with spaces', 'Visa'],
+    ['4111.1111.1111.1111', 'Visa'],
+    ['4111:1111:1111:1111', 'Visa'],
+    ['4111_1111_1111_1111', 'Visa'],
+    ['3fa85f64-5717-4562-b3fc-2c963f66afa6', 'Visa'],
+    [SIM_TOKENS.ok, '4111/1111/1111/1111'],
+    [SIM_TOKENS.ok, '4111·1111·1111·1111'],
+    [SIM_TOKENS.ok, '４１１１１１１１１１１１１１１１'],
   ])('refuses anything that looks like a card number or is not a token: %s / %s', async (ref, label) => {
     await expect(subscribe(deps, { organizationId: orgA, planCode: 'basic', paymentMethodRef: ref, paymentMethodLabel: label })).rejects.toMatchObject({ code: 'not_allowed' });
     expect(JSON.stringify(await db.select().from(schema.auditLog))).not.toContain('1111');
@@ -535,5 +546,138 @@ describe('dates written by the database itself', () => {
     clock = new Date('2026-03-01T00:00:00Z');
     await runDue(deps);
     expect((await sub(orgA)).status).toBe('past_due');
+  });
+});
+
+// Helpers for "the answer arrived later" scenarios: a provider whose responses are lost but whose charges happen.
+const lostAnswer = () => flaky(provider, { failNext: 1, chargeAnyway: true });
+const confirmByWebhook = async (key: string, id: string) => {
+  const [p] = await db.select().from(schema.payments).where(eq(schema.payments.idempotencyKey, key));
+  const { body, signature } = provider.signedEvent({ id, type: 'charge.succeeded', providerRef: `ref-${id}`, idempotencyKey: key });
+  expect(await handleWebhook(deps, body, signature)).toEqual({ ok: true });
+  return p!;
+};
+const flagged = () => db.select().from(schema.payments).where(sql`"refundNeededAt" is not null`);
+
+describe('second review round: payments confirmed later', () => {
+  it('a pending renewal is resolved with its own amount even after a downgrade or a price change (never stuck)', async () => {
+    await join(orgA, 'pro');
+    clock = new Date('2026-02-28T12:00:00Z');
+    expect(await runDue({ ...deps, provider: flaky(provider, { failNext: 1 }) })).toMatchObject({ pending: 1 });
+    await changePlan(deps, { organizationId: orgA, planCode: 'basic' });
+    await db.update(schema.billingPlans).set({ priceMinor: 300_000 }).where(eq(schema.billingPlans.code, 'pro'));
+    expect(await runDue(deps)).toMatchObject({ renewed: 1, errors: 0 });
+    const s = await sub(orgA);
+    expect(s).toMatchObject({ planCode: 'pro', pendingPlanCode: 'basic' }); // paid pro for this period; basic next
+    expect((await listPayments(db, orgA))[0]!.amountMinor).toBe(250_000);
+  });
+  it('an upgrade confirmed by webhook is applied, and later upgrades are not blocked', async () => {
+    await db.insert(schema.billingPlans).values({ code: 'max', name: 'Max', priceMinor: 400_000, currency: 'DOP' });
+    clock = new Date('2026-03-01T00:00:00Z');
+    await join(orgA, 'basic');
+    clock = new Date('2026-03-05T00:00:00Z');
+    const s = await sub(orgA);
+    await expect(changePlan({ ...deps, provider: lostAnswer() }, { organizationId: orgA, planCode: 'pro' })).rejects.toMatchObject({ code: 'payment_pending' });
+    await confirmByWebhook(`upgrade:${s.id}:${s.upgradeAttempt}`, 'evt_up');
+    expect((await sub(orgA)).planCode).toBe('pro');
+    expect(await changePlan(deps, { organizationId: orgA, planCode: 'max' })).toMatchObject({ effective: 'now' });
+    expect((await sub(orgA)).planCode).toBe('max');
+    expect(await flagged()).toEqual([]);
+  });
+  it('a pending upgrade resolved after the renewal does not buy the new period; it is flagged for a refund', async () => {
+    clock = new Date('2026-03-01T00:00:00Z');
+    await join(orgA, 'basic');
+    clock = new Date('2026-03-30T00:00:00Z');
+    const s = await sub(orgA);
+    await expect(changePlan({ ...deps, provider: flaky(provider, { failNext: 1 }) }, { organizationId: orgA, planCode: 'pro' })).rejects.toMatchObject({ code: 'payment_pending' });
+    clock = new Date('2026-04-01T00:00:00Z');
+    await runDue(deps); // renews basic for April
+    const [up] = await db.select().from(schema.payments).where(eq(schema.payments.idempotencyKey, `upgrade:${s.id}:${s.upgradeAttempt}`));
+    await changePlan(deps, { organizationId: orgA, planCode: 'basic' }).catch(() => null); // any later action resolves it
+    expect((await sub(orgA)).planCode).toBe('basic');
+    const f = await flagged();
+    expect(f.map((p) => p.id)).toContain(up!.id);
+    expect((await reconcile(deps, addDays(clock, -2))).map((m) => m.kind)).toContain('refund_needed');
+  });
+  it('a first charge confirmed by webhook activates the subscription', async () => {
+    await expect(subscribe({ ...deps, provider: lostAnswer() }, { organizationId: orgA, planCode: 'pro', paymentMethodRef: SIM_TOKENS.ok })).rejects.toMatchObject({ code: 'payment_pending' });
+    const s = await sub(orgA);
+    expect(s.status).toBe('incomplete');
+    await confirmByWebhook(`subscribe:${s.id}:${s.chargeAttempt}`, 'evt_first');
+    expect(await sub(orgA)).toMatchObject({ status: 'active', planCode: 'pro' });
+  });
+  it('a first charge still pending is settled before switching to the free plan: no orphan payment', async () => {
+    await expect(subscribe({ ...deps, provider: lostAnswer() }, { organizationId: orgA, planCode: 'pro', paymentMethodRef: SIM_TOKENS.ok })).rejects.toMatchObject({ code: 'payment_pending' });
+    const s = await subscribe(deps, { organizationId: orgA, planCode: 'free', paymentMethodRef: null });
+    expect(s).toMatchObject({ status: 'active', planCode: 'pro' }); // the paid charge was applied first
+    expect(await charges()).toHaveLength(1);
+    expect(await flagged()).toEqual([]);
+  });
+  it('"cancel at period end" during the renewal: not renewed, canceled, and the charge flagged for a refund', async () => {
+    await join(orgA, 'basic');
+    clock = new Date('2026-02-28T12:00:00Z');
+    const racing: PaymentProvider = {
+      name: provider.name,
+      async charge(i) {
+        const r = await provider.charge(i);
+        await db.update(schema.subscriptions).set({ cancelAtPeriodEnd: true }).where(eq(schema.subscriptions.organizationId, orgA));
+        return r;
+      },
+      listCharges: (s) => provider.listCharges(s),
+      verifyWebhook: (b, s) => provider.verifyWebhook(b, s),
+      isValidToken: (r) => provider.isValidToken(r),
+    };
+    const r = await runDue({ ...deps, provider: racing });
+    expect(r.refundNeeded).toHaveLength(1);
+    expect((await sub(orgA)).status).toBe('canceled');
+    expect(notices.some((n) => n.kind === 'payment_succeeded')).toBe(false);
+  });
+  it('canceling during an upgrade: charge flagged for a refund, plan unchanged, no "you are on Pro" notice', async () => {
+    clock = new Date('2026-03-01T00:00:00Z');
+    await join(orgA, 'basic');
+    clock = new Date('2026-03-05T00:00:00Z');
+    const racing: PaymentProvider = {
+      name: provider.name,
+      async charge(i) {
+        const r = await provider.charge(i);
+        await db.update(schema.subscriptions).set({ status: 'canceled', canceledAt: clock }).where(eq(schema.subscriptions.organizationId, orgA));
+        return r;
+      },
+      listCharges: (s) => provider.listCharges(s),
+      verifyWebhook: (b, s) => provider.verifyWebhook(b, s),
+      isValidToken: (r) => provider.isValidToken(r),
+    };
+    await expect(changePlan({ ...deps, provider: racing }, { organizationId: orgA, planCode: 'pro' })).rejects.toMatchObject({ code: 'not_applied' });
+    expect((await sub(orgA)).planCode).toBe('basic');
+    expect(await flagged()).toHaveLength(1);
+    expect(notices.some((n) => n.kind === 'plan_changed')).toBe(false);
+  });
+  it('applying the same payment twice is a no-op', async () => {
+    await join(orgA, 'basic');
+    const [p] = await listPayments(db, orgA);
+    expect(await applyPayment(deps, p!)).toBe('already');
+    expect(await flagged()).toEqual([]);
+  });
+});
+
+describe('second audit round', () => {
+  it('a trial without a payment method ends at the end of the trial, with no extra week', async () => {
+    await join(orgA, 'trial', null);
+    clock = addDays(T0, 14);
+    await runDue(deps);
+    expect((await sub(orgA)).status).toBe('canceled');
+    expect(notices.at(-1)).toMatchObject({ kind: 'subscription_canceled', data: { reason: 'trial_ended' } });
+  });
+  it('a webhook that keeps failing leaves a trace in the audit log', async () => {
+    await charge({ idempotencyKey: 'wh-trace', paymentMethodRef: SIM_TOKENS.networkError });
+    const { body, signature } = provider.signedEvent({ id: 'evt_t', type: 'charge.succeeded', providerRef: 'x', idempotencyKey: 'wh-trace' });
+    await db.execute(sql`alter table invoice add constraint invoice_block check (false) not valid`);
+    await expect(handleWebhook(deps, body, signature)).rejects.toThrow();
+    expect(await db.select().from(schema.auditLog).where(eq(schema.auditLog.action, 'billing.webhook_error'))).toHaveLength(1);
+  });
+  it('metric names are plain identifiers and increments are bounded', async () => {
+    for (const metric of ['__proto__', 'constructor', 'Members', 'a b', '']) await expect(checkLimit(db, { organizationId: orgA, metric })).rejects.toBeInstanceOf(BillingError);
+    await expect(checkLimit(db, { organizationId: orgA, metric: 'members', increment: -1 })).rejects.toBeInstanceOf(BillingError);
+    await expect(recordUsage(db, { organizationId: orgA, metric: 'members', by: 2 ** 31 })).rejects.toBeInstanceOf(BillingError);
   });
 });

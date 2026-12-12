@@ -51,6 +51,7 @@ CREATE TABLE "payment" (
 	"provider" text NOT NULL,
 	"providerRef" text,
 	"failureCode" text,
+	"refundNeededAt" timestamp,
 	"periodStart" timestamp,
 	"periodEnd" timestamp,
 	"createdAt" timestamp DEFAULT now() NOT NULL,

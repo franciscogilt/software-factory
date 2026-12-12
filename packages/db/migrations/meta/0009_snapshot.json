@@ -1,5 +1,5 @@
 {
-  "id": "c047b5f6-1349-45e3-92a9-297b8cdc7d67",
+  "id": "26d972dd-188d-4070-82bd-235dfb46e677",
   "prevId": "59716bb2-0dbe-421a-a563-a02973bd2c64",
   "version": "7",
   "dialect": "postgresql",
@@ -914,6 +914,12 @@
         "failureCode": {
           "name": "failureCode",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "refundNeededAt": {
+          "name": "refundNeededAt",
+          "type": "timestamp",
           "primaryKey": false,
           "notNull": false
         },

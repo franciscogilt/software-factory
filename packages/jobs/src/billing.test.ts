@@ -33,7 +33,7 @@ describe('provider from the environment', () => {
   it('is off unless the product declares one, and needs a webhook secret', () => {
     expect(createProvider(db, {})).toBeNull();
     expect(() => createProvider(db, { BILLING_PROVIDER: 'simulated' })).toThrow(/BILLING_WEBHOOK_SECRET/);
-    expect(createProvider(db, { BILLING_PROVIDER: 'simulated', BILLING_WEBHOOK_SECRET: 's' })?.name).toBe('simulated');
+    expect(createProvider(db, { BILLING_PROVIDER: 'simulated', BILLING_WEBHOOK_SECRET: 's', NODE_ENV: 'test' })?.name).toBe('simulated');
     expect(() => createProvider(db, { BILLING_PROVIDER: 'paypal', BILLING_WEBHOOK_SECRET: 's' })).toThrow(/Unknown/);
   });
 });
@@ -97,7 +97,7 @@ describe('alerts that need a person', () => {
     let clock = new Date('2026-01-31T12:00:00Z');
     await subscribe({ db, provider, notify: async () => {}, now: () => clock }, { organizationId: org, planCode: 'basic', paymentMethodRef: SIM_TOKENS.ok });
     clock = new Date('2026-02-28T12:00:00Z');
-    const racing = { name: provider.name, charge: async (i: Parameters<typeof provider.charge>[0]) => { const r = await provider.charge(i); await db.update(schema.subscriptions).set({ status: 'canceled' }).where(eq(schema.subscriptions.organizationId, org)); return r; }, listCharges: provider.listCharges.bind(provider), verifyWebhook: provider.verifyWebhook.bind(provider) };
+    const racing = { name: provider.name, charge: async (i: Parameters<typeof provider.charge>[0]) => { const r = await provider.charge(i); await db.update(schema.subscriptions).set({ status: 'canceled' }).where(eq(schema.subscriptions.organizationId, org)); return r; }, listCharges: provider.listCharges.bind(provider), verifyWebhook: provider.verifyWebhook.bind(provider), isValidToken: provider.isValidToken.bind(provider) };
     const deps = { db, provider: racing, notify: async () => {}, now: () => clock };
     await runBillingDue(deps, 'alertas@example.test', clock);
     const alerts = (await emails()).filter((e) => e.to === 'alertas@example.test');
@@ -113,7 +113,21 @@ describe('alerts that need a person', () => {
 
 describe('simulated provider in production', () => {
   it('is refused unless explicitly allowed (staging and demos only)', () => {
-    expect(() => createProvider(db, { BILLING_PROVIDER: 'simulated', BILLING_WEBHOOK_SECRET: 's', NODE_ENV: 'production' })).toThrow(/refused in production/);
+    expect(() => createProvider(db, { BILLING_PROVIDER: 'simulated', BILLING_WEBHOOK_SECRET: 's', NODE_ENV: 'production' })).toThrow(/refused outside development and tests/);
     expect(createProvider(db, { BILLING_PROVIDER: 'simulated', BILLING_WEBHOOK_SECRET: 's', NODE_ENV: 'production', BILLING_ALLOW_SIMULATED: 'yes' })?.name).toBe('simulated');
+  });
+});
+
+describe('simulated provider guard and notice texts', () => {
+  it('refuses the simulated provider when NODE_ENV is missing or unexpected', () => {
+    for (const NODE_ENV of [undefined, '', 'staging', 'prod']) expect(() => createProvider(db, { BILLING_PROVIDER: 'simulated', BILLING_WEBHOOK_SECRET: 's', NODE_ENV } as NodeJS.ProcessEnv)).toThrow(/refused outside/);
+    expect(createProvider(db, { BILLING_PROVIDER: 'simulated', BILLING_WEBHOOK_SECRET: 's', NODE_ENV: 'Test' } as NodeJS.ProcessEnv)).not.toBeNull();
+    expect(createProvider(db, { BILLING_PROVIDER: 'simulated', BILLING_WEBHOOK_SECRET: 's', NODE_ENV: 'production', BILLING_ALLOW_SIMULATED: 'yes' } as NodeJS.ProcessEnv)).not.toBeNull();
+  });
+  it('explains a trial that ended without a payment method in both languages', () => {
+    const e = noticeEmail({ organizationId: org, kind: 'subscription_canceled', data: { reason: 'trial_ended' } });
+    expect(e.text).toMatch(/prueba gratis terminó/);
+    expect(e.text).toMatch(/free trial ended/);
+    expect(noticeEmail({ organizationId: org, kind: 'trial_ending', data: { trialEndsAt: '2026-03-01T00:00:00Z' } }, ['en']).subject).toBe('Your free trial ends soon');
   });
 });

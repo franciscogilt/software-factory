@@ -23,6 +23,8 @@ export interface PaymentProvider {
   listCharges(since: Date): Promise<ProviderCharge[]>;
   // Returns the event only if the signature is valid; null otherwise.
   verifyWebhook(rawBody: string, signature: string): ProviderEvent | null;
+  // The exact format of this provider's payment tokens (an allowlist): anything else, a card number included, is refused.
+  isValidToken(ref: string): boolean;
 }
 
 export class ProviderError extends Error {}
